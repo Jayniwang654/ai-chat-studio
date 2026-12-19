@@ -1,0 +1,118 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797636903089,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797636903089,
+      "tag": "0002_chat_studio_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797636903089,
+      "tag": "0003_member_strengths_and_workflow",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797638560640,
+      "tag": "0004_remove_deepseek_qianwen_doubao_members",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797638831326,
+      "tag": "0005_member_access_notes_agent_relay",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797639022057,
+      "tag": "0006_api_direct_relay_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797639901141,
+      "tag": "0007_host_primary_responder_persona",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797639986787,
+      "tag": "0008_relay_events_and_retry_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797640057047,
+      "tag": "0009_update_welcome_default_responder",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797641444065,
+      "tag": "0010_relay_dispatch_tracking",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797641533347,
+      "tag": "0011_message_reply_quote",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797641841543,
+      "tag": "0012_fresh_chat_pending_after_clear",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797642131656,
+      "tag": "0013_relay_parallel_dispatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797645499011,
+      "tag": "0014_debate_conclusion_personas",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797645544280,
+      "tag": "0015_host_persona_debate_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1797646579824,
+      "tag": "0016_member_channel_health_personas",
+      "breakpoints": true
+    }
+  ]
+}

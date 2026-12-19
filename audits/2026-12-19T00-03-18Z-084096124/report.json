@@ -1,0 +1,190 @@
+{
+  "ok": true,
+  "url": "https://artifact-capture.invalid/spaces/v2/hatch-audit-6f8b7fd4-31e1-4191-8131-9ae6e1272aca/",
+  "duration_ms": 9202.303501,
+  "output_dir": "/home/hatch/workspace/ts-spaces/ai-liao-tian-gong-zuo-shi/audits/2026-12-19T00-03-18Z-084096124",
+  "nav_status": 200,
+  "viewports": {
+    "desktop": {
+      "width": 1440,
+      "height": 900,
+      "screenshot_path": "/home/hatch/workspace/ts-spaces/ai-liao-tian-gong-zuo-shi/audits/2026-12-19T00-03-18Z-084096124/screenshot.png",
+      "fullpage_screenshot_path": "/home/hatch/workspace/ts-spaces/ai-liao-tian-gong-zuo-shi/audits/2026-12-19T00-03-18Z-084096124/screenshot-full.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 758,
+      "screenshot_path": "/home/hatch/workspace/ts-spaces/ai-liao-tian-gong-zuo-shi/audits/2026-12-19T00-03-18Z-084096124/screenshot-mobile.png"
+    }
+  },
+  "targets": null,
+  "mobile_layout": {
+    "viewport_width": 390,
+    "scroll_width": 390,
+    "overflow_px": 0,
+    "widest_selector": null,
+    "verdict": "pass"
+  },
+  "horizontal_scrollers": [],
+  "unreachable_controls": {
+    "desktop": [],
+    "mobile": []
+  },
+  "clipped": {
+    "desktop": [
+      {
+        "tag": "label",
+        "text": "輸入任務或訊息",
+        "kind": "text_truncated",
+        "overflow_px": 111,
+        "bbox": [
+          335,
+          750,
+          1,
+          1
+        ]
+      }
+    ],
+    "mobile": [
+      {
+        "tag": "label",
+        "text": "輸入任務或訊息",
+        "kind": "text_truncated",
+        "overflow_px": 111,
+        "bbox": [
+          11,
+          525,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  "images": {
+    "total": 0,
+    "broken": [],
+    "duplicate": [],
+    "unstable": [],
+    "failed_requests": [],
+    "external_blocked": {
+      "count": 0,
+      "sample": []
+    },
+    "sample_urls": [],
+    "verdict": "pass"
+  },
+  "text_issues": [],
+  "console_errors": [],
+  "console_warnings": [],
+  "external_fetch_failures": 2,
+  "external_fetch_failure_samples": [
+    "console.error: Failed to load resource: net::ERR_SOCKS_CONNECTION_FAILED (https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap)",
+    "console.error: Failed to load resource: net::ERR_SOCKS_CONNECTION_FAILED (https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap)"
+  ],
+  "blocked_requests": [],
+  "external_requests": [
+    {
+      "url": "https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap",
+      "method": "GET",
+      "resource_type": "stylesheet"
+    }
+  ],
+  "external_requests_dropped": 0,
+  "external_requests_dropped_data_bearing": 0,
+  "transport_ledger_active": true,
+  "egress_lockdown": true,
+  "transport_connections": [
+    {
+      "host": "artifact-capture.invalid",
+      "port": 443,
+      "connects": 2,
+      "bytes_up": 4040,
+      "bytes_down": 4662
+    },
+    {
+      "host": "fonts.googleapis.com",
+      "port": 443,
+      "connects": 2,
+      "bytes_up": 0,
+      "bytes_down": 0,
+      "policy_denied": true
+    }
+  ],
+  "transport_udp_attempts": 0,
+  "transport_overflow": 0,
+  "unexplained_transport_hosts": [],
+  "broken_assets": [],
+  "blocked_affordances": [],
+  "interactive_nodes": 17,
+  "aria_snapshot": "- banner:\n  - button \"切換或管理房間\":\n    - text: 工作室大廳\n    - img\n  - button \"匯出存檔\":\n    - img\n  - button \"成員\":\n    - img\n    - text: 成員\n- region \"成員座位\":\n  - button \"小米，主持，已接入，已選本輪發言\" [pressed]:\n    - text: 小米 主持\n    - img\n  - button \"GPT，規劃，待接入 · 可中轉\": GPT 規劃\n  - button \"Claude，審查，待接入 · 可中轉\": Claude 審查\n  - button \"Gemini，執行，待接入 · 可中轉\": Gemini 執行\n  - button \"Groq，快速執行，待接入 · 可中轉\": Groq 快速執行\n  - button \"Grok，批評，待接入 · 可中轉\": Grok 批評\n  - paragraph: 點座位選本輪發言成員，或在訊息打 @成員名／@全體。綠點＝已接入，黃點＝待接入（中轉）。\n- paragraph: 工作室開張。把任務丟進來，點上方座位選本輪發言成員（或在訊息裡 @成員名、@全體），選模式後送出。\n- paragraph: 小米是主持，會直接回覆；GPT、Claude、Gemini 等外部席位尚未直連（還沒設定 API key 或串接），被點名時會產生提示詞——複製貼到它的免費版網頁，再把回覆貼回來，就完成群聊中轉。成員卡有標每位免費接入方式，有免費 API 的（Gemini、Groq）也寫明了。\n- contentinfo:\n  - group \"協作模式\":\n    - button \"討論\" [pressed]:\n      - img\n      - text: 討論\n    - button \"辯論\":\n      - img\n      - text: 辯論\n    - button \"分工\":\n      - img\n      - text: 分工\n    - button \"Race\":\n      - img\n      - text: Race\n  - paragraph: 選好的成員依序發言，能看到彼此的話，互相補充反駁。 本輪：小米。\n  - text: 輸入任務或訊息\n  - textbox \"輸入任務或訊息\"\n  - button \"一鍵協作流程\":\n    - img\n    - text: 一鍵協作流程\n  - button \"成員發言\":\n    - img\n    - text: 成員發言\n  - button \"送出\" [disabled]:\n    - img\n    - text: 送出",
+  "document_text": {
+    "path": "/home/hatch/workspace/ts-spaces/ai-liao-tian-gong-zuo-shi/audits/2026-12-19T00-03-18Z-084096124/document-text.txt",
+    "chars": 643,
+    "truncated": false,
+    "visible_words": 41
+  },
+  "audit_session_id": "8a52f49b-23e5-47ae-8a12-de8292d96d8c",
+  "readiness": {
+    "desktop": {
+      "settled": true,
+      "settle_ms": 1107,
+      "in_flight": 0,
+      "network_idle": true,
+      "retried": false
+    },
+    "mobile": {
+      "settled": true,
+      "settle_ms": 975,
+      "in_flight": 0,
+      "network_idle": true,
+      "retried": false
+    }
+  },
+  "color_scheme": {
+    "declared": "light dark",
+    "media_dependent": null,
+    "dark_frame": false
+  },
+  "mobile_ms": 2925.9115139999994,
+  "cold_launch_ms": 4783.847591000001,
+  "desktop_ms": 3154.961837,
+  "quality_probes_telemetry": {
+    "probes_measured": true,
+    "probes_desktop_complete": true,
+    "probes_mobile_complete": true,
+    "probes_timed_out": false,
+    "probes_surfaced": false,
+    "probes_ms": 157,
+    "contrast_light_count": 2,
+    "contrast_dark_count": 0,
+    "mobile_small_text_count": 6,
+    "mobile_small_targets_count": 0,
+    "unnamed_controls_count": 0,
+    "unlabeled_inputs_count": 0,
+    "hidden_focus_outline_count": 0,
+    "broken_local_images_count": 0,
+    "narrow_column": false,
+    "width_utilization_pct": 98,
+    "wide_inputs_count": 0,
+    "raw_emoji_tofu_count": 0,
+    "clickable_non_semantic_count": 0,
+    "tablet_overflow_px": 0,
+    "landscape_overflow_px": 0,
+    "landscape_header_ratio_pct": 0,
+    "ui_alignment_leads_count": 5,
+    "blocking_defect_count": 8
+  },
+  "browser_launches": 1,
+  "audit_path": "shared-concurrent",
+  "diagnostics": {
+    "audit_path": "shared-concurrent",
+    "concurrent_ran": true,
+    "concurrent_desktop_retry": false,
+    "concurrent_mobile_retry": false,
+    "shared_launch_failed": false,
+    "nav_retries": 0,
+    "settle_retries": 0,
+    "mobile_overflow_px": 0,
+    "phone_bar": "app_shell"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "description": "多 AI 聊天工作室，讓不同 AI 成員在同一聊天室協作任務。",
+  "entry": "client/dist/index.html",
+  "name": "AI 聊天工作室",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ai-liao-tian-gong-zuo-shi"
+}
