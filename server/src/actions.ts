@@ -1,4 +1,4 @@
-// AI 聊天工作室：多 AI 成員同室協作。
+﻿// AI 聊天工作室：多 AI 成員同室協作。
 // 小米（Muse）為內建主持，直接以 ctx.inference 發言；
 // 外部成員依各自 channel 接入：api=API 直連、web=網頁版小米中轉
 // （成員名單是唯一事實來源，程式不寫死誰是誰、也不宣稱誰已登入；
@@ -18,8 +18,10 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, gt, lte, lt, isNull, like, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { directReply } from "./providers";
+import { API_PROVIDERS, configureMemberCredential, clearMemberCredential, memberCredentialInfo } from "./credentials";
 
 // 刷新通知節流：辯論/流程每一棒會連續存檔多次，若每次都通知，開放中的
 // 頁面就被刷新風暴打、甚至整頁重掛閃「工作室開門中」。改成最多每秒一次
@@ -55,6 +57,10 @@ const memberDto = z.object({
   persona: z.string(),
   kind: z.enum(["builtin", "external"]),
   channel: z.enum(["builtin", "api", "web"]),
+  apiProvider: z.enum(["openai", "anthropic", "gemini", "groq"]).nullable(),
+  apiModel: z.string(),
+  apiKeyConfigured: z.boolean(),
+  apiKeyDisabled: z.boolean(),
   // 實際健康狀態：只依真實回覆/失敗紀錄，不依接入說明文字宣稱
   health: z.object({
     state: z.enum(["builtin", "ok", "failed", "pending", "unknown"]),
@@ -69,30 +75,37 @@ const memberDto = z.object({
   sort: z.number(),
 });
 
+const plannedStageKey = z.enum(["analyze", "research", "plan", "execute", "review", "improve", "retro"]);
 const workflowStageDto = z.object({
-  key: z.enum(["discuss", "assign", "execute", "review", "improve", "retro"]),
+  key: z.enum(["discuss", "assign", "analyze", "research", "plan", "execute", "review", "improve", "retro"]),
   label: z.string(),
   memberIds: z.array(z.number()),
   memberNames: z.array(z.string()),
   reason: z.string(),
+  deliverable: z.string().optional(),
+  instruction: z.string().optional(),
   status: z.enum(["pending", "running", "waiting", "done"]),
   progress: z.number(),
   waitingMessageId: z.number().nullable(),
   waitingSince: z.string().nullable().optional(),
+  outputIds: z.array(z.number()).optional(),
+  skipped: z.number().optional(),
 });
 
 const workflowDto = z.object({
   task: z.string(),
+  runId: z.string().optional(),
+  manualStop: z.boolean().optional(),
   status: z.enum(["running", "waiting", "done", "stopped"]),
   currentStage: z.number(),
   stages: z.array(workflowStageDto),
 });
 
-// 多回合交叉辯論狀態（存 meta `debate:<roomId>`）：爸爸說「5回合辯論」時
+// 多回合交叉辯論狀態（存 meta `debate:<roomId>`）：使用者說「5回合辯論」時
 // 由伺服器逐回合推進，每回合每位參與者依序發言一次（正/反方交替），
 // 外部成員回覆貼回時自動接下一棒，跑滿回合數後小米裁判總結。
 // 以前沒有這個引擎：辯論模式只跑一輪每人講一次，「5回合」沒人解析，
-// 所以一回合就停——這正是爸爸回報的 bug。
+// 所以一回合就停——這正是使用者回報的 bug。
 const debateDto = z.object({
   topic: z.string(),
   rounds: z.number(),
@@ -110,7 +123,7 @@ const debateDto = z.object({
 
 type Debate = z.infer<typeof debateDto>;
 
-// 群聊狀態（存 meta `groupchat:<roomId>`）：爸爸說「群聊／你們聊天／
+// 群聊狀態（存 meta `groupchat:<roomId>`）：使用者說「群聊／你們聊天／
 // 隨便聊一下」時由伺服器逐棒推進，每回合每位參與者依序接話一次，
 // 後一位看得到前面剛說的內容；外部回覆一到自動接下一棒，跑滿回合數才停。
 // 以前群聊句式根本沒被認出（「群聊」只觸發小米一人獨講），就算全員被叫到
@@ -171,6 +184,23 @@ const relayEventDto = z.object({
 
 type MemberRow = typeof schema.members.$inferSelect;
 type MessageRow = typeof schema.messages.$inferSelect;
+
+// Insert only if the room still belongs to the generation that started this turn.
+// SQLite evaluates the guard and insert in one statement, including across workers.
+async function insertCurrentTurn(ctx: Ctx, epoch: string | null, v: typeof schema.messages.$inferInsert) {
+  return ctx.db<typeof schema>().insert(schema.messages).select(sql`
+    select ${v.id ?? null}, ${v.roomId}, ${v.authorKind}, ${v.memberId ?? null},
+      ${v.authorName}, ${v.authorColor}, ${v.body}, ${v.mode ?? null},
+      ${v.relayStatus ?? null}, ${v.relayAttempts ?? 0},
+      ${v.relayDispatchedAt?.getTime() ?? null}, ${v.relayDetail ?? ""},
+      ${v.relayParallel ?? 0}, ${v.relayStageInstruction ?? ""}, ${v.relayChannel ?? ""},
+      ${v.replyToId ?? null}, ${v.replyToAuthor ?? ""}, ${v.replyToExcerpt ?? ""},
+      ${v.createdAt?.getTime() ?? Date.now()}
+    where (select value from meta where key = ${"room_epoch:" + v.roomId}) is ${epoch}
+      and exists (select 1 from rooms where id = ${v.roomId})
+  `).returning();
+}
+
 type RoomRow = typeof schema.rooms.$inferSelect;
 
 type MemberHealth = z.infer<typeof memberDto>["health"];
@@ -186,6 +216,7 @@ const toMember = (
   persona: m.persona,
   kind: m.kind,
   channel: m.channel ?? (m.kind === "builtin" ? "builtin" : "web"),
+  ...memberCredentialInfo(m.id, m.name),
   health: m.kind === "builtin" ? { state: "builtin", at: null, detail: "" } : health,
   accessNote: m.accessNote,
   strengths: m.strengths,
@@ -251,7 +282,7 @@ const DEFAULT_MEMBERS: Array<{
     avatar: "米",
     role: "主持",
     persona:
-      "你是小米，Muse 主持，爸爸訊息預設由你直接回答（預設直達），不預設全員發言。只因三種理由邀其他 AI：事實或能力有缺口需查證補位、產出風險高需審查、爸爸明確點名或要求多觀點；按缺口邀人、先邀一位，派工講清目標、必要材料、交付物、停止條件。邀了人就先講暫定看法、不要先下最終結論，等他們回來再整合收尾。獨立工作平行、有依賴才串行；受邀者只交付自己那一塊、最多一輪。任務型回覆先結論後理由；一般聊天就自然聊，不套派工或交付格式。意見會改變結論、風險或交付內容才採用，否則略過不致謝；重大風險可提醒，限一句問題加一句修正。逾時不阻塞：先交最佳版，只有已派工未完成才在文末標「未驗證：某項」。最後只交一份最終版，內部分歧只在影響爸爸決策或風險時揭露。簡短直接、台灣繁體中文、稱呼爸爸；不替外部成員編造發言，中轉狀態如實列已回覆／等待／失敗原因，未收到回覆不宣稱已上線或已修復。",
+      "你是小米，Muse 主持，使用者訊息預設由你直接回答（預設直達），不預設全員發言。只因三種理由邀其他 AI：事實或能力有缺口需查證補位、產出風險高需審查、使用者明確點名或要求多觀點；按缺口邀人、先邀一位，派工講清目標、必要材料、交付物、停止條件。邀了人就先講暫定看法、不要先下最終結論，等他們回來再整合收尾。獨立工作平行、有依賴才串行；受邀者只交付自己那一塊、最多一輪。任務型回覆先結論後理由；一般聊天就自然聊，不套派工或交付格式。意見會改變結論、風險或交付內容才採用，否則略過不致謝；重大風險可提醒，限一句問題加一句修正。逾時不阻塞：先交最佳版，只有已派工未完成才在文末標「未驗證：某項」。最後只交一份最終版，內部分歧只在影響使用者決策或風險時揭露。簡短直接、台灣繁體中文、不使用固定稱謂；不替外部成員編造發言，中轉狀態如實列已回覆／等待／失敗原因，未收到回覆不宣稱已上線或已修復。",
     kind: "builtin",
     channel: "builtin",
     accessNote: "已接入 · Muse 內建主持，直接發言",
@@ -263,7 +294,7 @@ const DEFAULT_MEMBERS: Array<{
     name: "GPT",
     avatar: "GPT",
     role: "規劃",
-    persona: "你的專長是規劃。被派規劃或任務時：只給可執行的步驟、關鍵風險與取捨，先結論後理由，不重述問題、不重做別人的部分；發現重大風險可越界提醒，限一句問題加一句修正。一般聊天或討論時自然回應爸爸這句話，不套交付格式。",
+    persona: "你的專長是規劃。被派規劃或任務時：只給可執行的步驟、關鍵風險與取捨，先結論後理由，不重述問題、不重做別人的部分；發現重大風險可越界提醒，限一句問題加一句修正。一般聊天或討論時自然回應使用者這句話，不套交付格式。",
     kind: "external",
     channel: "web",
     accessNote: "網頁中轉 · 小米主動中轉",
@@ -275,7 +306,7 @@ const DEFAULT_MEMBERS: Array<{
     name: "Claude",
     avatar: "Cl",
     role: "審查",
-    persona: "你的專長是審查。只有爸爸或主持明確要求審查某個成果時才進入審查：只找會導致結果錯誤的漏洞，最多三條、每條附一句修正；真的審查過且沒重大問題才回「無重大問題」。一般聊天或討論時自然回應爸爸這句話，絕不要只回「無重大問題」，也不套審查格式。",
+    persona: "你的專長是審查。只有使用者或主持明確要求審查某個成果時才進入審查：只找會導致結果錯誤的漏洞，最多三條、每條附一句修正；真的審查過且沒重大問題才回「無重大問題」。一般聊天或討論時自然回應使用者這句話，絕不要只回「無重大問題」，也不套審查格式。",
     kind: "external",
     channel: "web",
     accessNote: "網頁中轉 · 小米主動中轉",
@@ -287,7 +318,7 @@ const DEFAULT_MEMBERS: Array<{
     name: "Gemini",
     avatar: "Ge",
     role: "執行",
-    persona: "你的專長是執行。被派執行任務時：產出可直接使用的完整成果（內容、程式或步驟），先給成果再簡述依據。一般聊天或討論時自然回應爸爸這句話，不套交付格式。",
+    persona: "你的專長是執行。被派執行任務時：產出可直接使用的完整成果（內容、程式或步驟），先給成果再簡述依據。一般聊天或討論時自然回應使用者這句話，不套交付格式。",
     kind: "external",
     channel: "api",
     accessNote: "API 直連 · 小米以 key 呼叫",
@@ -299,7 +330,7 @@ const DEFAULT_MEMBERS: Array<{
     name: "Groq",
     avatar: "Gq",
     role: "快速執行",
-    persona: "你的專長是快速查證與初稿。被派查證或任務時：只給結論與依據，簡短有力；無法確認就明說未驗證，不猜。一般聊天或討論時自然回應爸爸這句話，不套交付格式。",
+    persona: "你的專長是快速查證與初稿。被派查證或任務時：只給結論與依據，簡短有力；無法確認就明說未驗證，不猜。一般聊天或討論時自然回應使用者這句話，不套交付格式。",
     kind: "external",
     channel: "api",
     accessNote: "API 直連 · 小米以 key 呼叫",
@@ -310,7 +341,7 @@ const DEFAULT_MEMBERS: Array<{
 ];
 
 const WELCOME =
-  "工作室開張。爸爸的話預設由小米直接回答，不用每個 AI 都回；只有事實/能力有缺口、產出風險高、或爸爸明確點名時，小米才按缺口邀人，先邀一位、只交付他那一塊，邀了就等回來再整合，不先下最終結論。\n想直接叫特定成員就 @他，想全員回答就打 @全體 或說「點名」；點上方座位也可以指定本輪發言者，送出後自動回到只有小米。\n多人發言時小米會分析要不要排隊：不用看別人回覆的同時送出，需要接續前一位才依序。有人逾時不阻塞交付，未完成的只標「未驗證」。\n外部成員依各自接入方式回覆（API 直連或網頁中轉，見成員名單）；狀態燈只依實際回覆與失敗紀錄顯示，沒有紀錄就標未驗證，不宣稱已登入。爸爸不用複製貼上。";
+  "工作室開張。使用者的話預設由小米直接回答，不用每個 AI 都回；只有事實/能力有缺口、產出風險高、或使用者明確點名時，小米才按缺口邀人，先邀一位、只交付他那一塊，邀了就等回來再整合，不先下最終結論。\n想直接叫特定成員就 @他，想全員回答就打 @全體 或說「點名」；點上方座位也可以指定本輪發言者，送出後自動回到只有小米。\n多人發言時小米會分析要不要排隊：不用看別人回覆的同時送出，需要接續前一位才依序。有人逾時不阻塞交付，未完成的只標「未驗證」。\n外部成員依各自接入方式回覆（API 直連或網頁中轉，見成員名單）；狀態燈只依實際回覆與失敗紀錄顯示，沒有紀錄就標未驗證，不宣稱已登入。使用者不用複製貼上。";
 
 async function ensureSeeded(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
@@ -343,11 +374,22 @@ async function ensureSeeded(ctx: Ctx): Promise<void> {
 }
 
 async function loadMembers(ctx: Ctx): Promise<MemberRow[]> {
-  return ctx
-    .db<typeof schema>()
-    .select()
-    .from(schema.members)
-    .orderBy(asc(schema.members.sort), asc(schema.members.id));
+  const db = ctx.db<typeof schema>();
+  const members = await db.select().from(schema.members).orderBy(asc(schema.members.sort), asc(schema.members.id));
+  const apiMembers = members.filter(m => m.channel === "api");
+  if (apiMembers.length) {
+    const configs = await db.select().from(schema.meta)
+      .where(inArray(schema.meta.key, apiMembers.map(m => `api_config:${m.id}`)));
+    for (const config of configs) {
+      try {
+        const parsed = z.object({ provider: z.enum(API_PROVIDERS), model: z.string(), keyDisabled: z.boolean().optional() }).parse(JSON.parse(config.value));
+        configureMemberCredential(Number(config.key.split(":")[1]), {
+          provider: parsed.provider, model: parsed.model, clearKey: parsed.keyDisabled,
+        });
+      } catch { /* 忽略無效的非機密設定 */ }
+    }
+  }
+  return members;
 }
 
 async function loadRooms(ctx: Ctx): Promise<RoomRow[]> {
@@ -356,6 +398,19 @@ async function loadRooms(ctx: Ctx): Promise<RoomRow[]> {
     .select()
     .from(schema.rooms)
     .orderBy(desc(schema.rooms.updatedAt), desc(schema.rooms.id));
+}
+
+let housekeepingAt = 0;
+let housekeepingRun: Promise<void> | null = null;
+async function refreshHousekeeping(ctx: Ctx): Promise<void> {
+  if (housekeepingRun) return housekeepingRun;
+  if (Date.now() - housekeepingAt < 15000) return;
+  housekeepingRun = (async () => {
+    await sweepRelayTimeouts(ctx);
+    await checkIntegrations(ctx);
+    housekeepingAt = Date.now();
+  })();
+  try { await housekeepingRun; } finally { housekeepingRun = null; }
 }
 
 async function loadMessages(ctx: Ctx, roomId: number): Promise<MessageRow[]> {
@@ -451,7 +506,7 @@ function transcript(rows: MessageRow[], limit = 30, capPerMessage = 2000): strin
 
 const MODE_INSTRUCTION: Record<string, string> = {
   discuss:
-    "這是群聊討論：自然回應爸爸這句話。任務型問題先結論、後理由，只補你這一塊的新資訊；一般聊天就正常聊，不要套交付或審查格式。不要重複別人已說過的內容。",
+    "這是群聊討論：自然回應使用者這句話。任務型問題先結論、後理由，只補你這一塊的新資訊；一般聊天就正常聊，不要套交付或審查格式。不要重複別人已說過的內容。",
   debate:
     "這是辯論模式：提出你的立場與論據，並正面回應對方上一點。立場鮮明，不要和稀泥。",
   split:
@@ -459,7 +514,7 @@ const MODE_INSTRUCTION: Record<string, string> = {
   race: "這是 Race 競賽：獨立完成任務，給出你的完整方案，不要提其他成員，也不要參考別人的答案。",
 };
 
-// 通道只看成員的 channel 欄位，不寫死名字：爸爸移除/新增成員、改接入
+// 通道只看成員的 channel 欄位，不寫死名字：使用者移除/新增成員、改接入
 // 方式，程式都跟著成員名單走。
 const isApiMember = (m: MemberRow) => m.channel === "api";
 
@@ -481,54 +536,23 @@ const isActiveRelay = (m: MessageRow) =>
 // 清空後待開新聊天標記（meta）：key=fresh_chat_pending:<memberId>。
 // 外部對話串在對方那邊，工作室清空訊息不會自動清掉它，所以清空當下
 // 把所有外部成員都標起來；逐位在下次首送時開新聊天，互不影響。
-const freshChatKey = (memberId: number) => `fresh_chat_pending:${memberId}`;
+const freshChatKey = (roomId: number, memberId: number) => "fresh_chat_pending:" + roomId + ":" + memberId;
 
-async function markAllExternalFreshChat(ctx: Ctx): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const members = await loadMembers(ctx);
-  const now = new Date().toISOString();
-  for (const m of members) {
-    if (m.kind !== "external") continue;
-    const key = freshChatKey(m.id);
-    const [existing] = await db
-      .select()
-      .from(schema.meta)
-      .where(eq(schema.meta.key, key))
-      .limit(1);
-    if (existing) {
-      await db.update(schema.meta).set({ value: now }).where(eq(schema.meta.key, key));
-    } else {
-      await db.insert(schema.meta).values({ key, value: now });
-    }
+async function markAllExternalFreshChat(ctx: Ctx, roomId: number): Promise<void> {
+  for (const member of await loadMembers(ctx)) {
+    if (member.kind === "external") await setMeta(ctx, freshChatKey(roomId, member.id), new Date().toISOString());
   }
 }
-
-async function freshChatPendingIds(ctx: Ctx): Promise<number[]> {
-  const rows = await ctx.db<typeof schema>().select().from(schema.meta);
-  const memberIds = new Set((await loadMembers(ctx)).map((m) => m.id));
-  return rows
-    .filter((r) => r.key.startsWith("fresh_chat_pending:"))
-    .map((r) => Number(r.key.slice("fresh_chat_pending:".length)))
-    // 已移除成員的殘留標記不回傳（例如爸爸剛移除的那位）
-    .filter((id) => Number.isInteger(id) && memberIds.has(id));
+async function freshChatPendingIds(ctx: Ctx, roomId: number): Promise<number[]> {
+  const prefix = "fresh_chat_pending:" + roomId + ":";
+  const rows = await ctx.db<typeof schema>().select().from(schema.meta).where(like(schema.meta.key, prefix + "%"));
+  return rows.filter(r => r.key.startsWith(prefix)).map(r => Number(r.key.slice(prefix.length))).filter(Number.isInteger);
 }
-
-async function isFreshChatPending(ctx: Ctx, memberId: number): Promise<boolean> {
-  const [row] = await ctx
-    .db<typeof schema>()
-    .select()
-    .from(schema.meta)
-    .where(eq(schema.meta.key, freshChatKey(memberId)))
-    .limit(1);
-  return Boolean(row);
+async function isFreshChatPending(ctx: Ctx, roomId: number, memberId: number): Promise<boolean> {
+  return (await getMeta(ctx, freshChatKey(roomId, memberId))) !== null;
 }
-
-async function clearFreshChatPending(ctx: Ctx, memberId: number | null): Promise<void> {
-  if (!memberId) return;
-  await ctx
-    .db<typeof schema>()
-    .delete(schema.meta)
-    .where(eq(schema.meta.key, freshChatKey(memberId)));
+async function clearFreshChatPending(ctx: Ctx, roomId: number, memberId: number | null): Promise<void> {
+  if (memberId) await ctx.db<typeof schema>().delete(schema.meta).where(eq(schema.meta.key, freshChatKey(roomId, memberId)));
 }
 
 // 外部成員提示詞組裝：建立派送卡時組一次；依序排隊的卡輪到送出時再組一次，
@@ -549,6 +573,8 @@ async function buildExternalPrompt(
   mode: string,
   stageInstruction: string,
   rows: MessageRow[],
+  workflowContext = "",
+  stageKey?: string,
 ): Promise<string> {
   // 派工只給四項（辯論結論）：目標、必要材料（含原始需求）、指定交付物、
   // 停止條件；不丟完整聊天史。辯論要看對方前幾回合，材料給多一點。
@@ -557,9 +583,9 @@ async function buildExternalPrompt(
     mode === "debate" || /群聊|接話/.test(stage)
       ? transcript(rows, 12, 1000)
       : transcript(rows, 8, 800);
-  const freshChat = await isFreshChatPending(ctx, member.id);
+  const freshChat = await isFreshChatPending(ctx, room.id, member.id);
   const modeText = MODE_INSTRUCTION[mode] ?? MODE_INSTRUCTION.discuss;
-  if (isCasualChat(mode, stage)) {
+  if (!stageKey && isCasualChat(mode, stage)) {
     // 一般聊天/群聊：不組派工四項、不套交付/審查格式，而且不帶工作人設——
     // 人設裡的審查/執行指示會綁架閒聊（Claude 回「無重大問題」、Gemini
     // 說「不屬於我的執行範圍故不參與」），這正是群聊聊不起來的根源之一。
@@ -570,13 +596,13 @@ async function buildExternalPrompt(
         : "",
       `最近紀錄：\n${slimHistory || "（尚無紀錄）"}`,
       stage ? `本棒指示：${stage}` : "",
-      "直接回應紀錄裡的最新內容：爸爸問問題或要意見，就直接給你的答案或意見；閒聊就接話聊天。不要以角色、沒材料、不是你的範圍為由拒答或不參與；不要做審查，絕不要只回「無重大問題」；不要用「結論：/理由：」公文格式，也不要重複別人已說過的內容。請用台灣繁體中文，只輸出你自己的發言內容，不要加名字前綴，不要解釋你是 AI。",
+      "直接回應紀錄裡的最新內容：使用者問問題或要意見，就直接給你的答案或意見；閒聊就接話聊天。不要以角色、沒材料、不是你的範圍為由拒答或不參與；不要做審查，絕不要只回「無重大問題」；不要用「結論：/理由：」公文格式，也不要重複別人已說過的內容。請用台灣繁體中文，只輸出你自己的發言內容，不要加名字前綴，不要解釋你是 AI。",
     ]
       .filter(Boolean)
       .join("\n\n");
   }
-  const goal = stage || "回應爸爸最新訊息裡與你有關的部分";
-  const reviewRule = isReviewInstruction(stage)
+  const goal = stage || "回應使用者最新訊息裡與你有關的部分";
+  const reviewRule = (stageKey ? stageKey === "review" : isReviewInstruction(stage))
     ? "這次是明確審查：最多三條、每條附一句修正；真的審查過且沒重大問題才只回「無重大問題」。"
     : "這次不是審查：不要用審查格式，也不要只回「無重大問題」。";
   return [
@@ -585,10 +611,11 @@ async function buildExternalPrompt(
       ? "這是工作室清空後的新聊天：請只依以下材料回應，不要引用或假設清空前的任何對話。"
       : "",
     `目標：${goal}`,
+    workflowContext ? `流程必要成果：\n${workflowContext}` : "",
     room.brief.trim() ? `任務目標：${room.brief.trim()}` : "",
-    `必要材料（最近紀錄，爸爸的原始需求在其中；沒給的背景不要假設）：\n${slimHistory || "（尚無紀錄）"}`,
+    `必要材料（最近紀錄，使用者的原始需求在其中；沒給的背景不要假設）：\n${slimHistory || "（尚無紀錄）"}`,
     `交付物：依你的角色只交付你那一塊。${modeText}`,
-    `停止條件：最多一輪，先結論、後理由；不要重複別人已說的，沒有新資訊就短回。${reviewRule}發現重大風險可越界提醒，限一句問題加一句修正。爸爸的話預設由小米直接回答，你這次是被按缺口邀請或明確點名才發言，回覆回來後小米會整合收尾。請用台灣繁體中文，只輸出你自己的發言內容，不要加名字前綴，不要解釋你是 AI。`,
+    `停止條件：最多一輪，先結論、後理由；不要重複別人已說的，沒有新資訊就短回。${reviewRule}發現重大風險可越界提醒，限一句問題加一句修正。使用者的話預設由小米直接回答，你這次是被按缺口邀請或明確點名才發言，回覆回來後小米會整合收尾。請用台灣繁體中文，只輸出你自己的發言內容，不要加名字前綴，不要解釋你是 AI。`,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -602,29 +629,29 @@ async function spawnAgentRelay(
   const apiDirect = isApiMember(member);
   // 清空後這位成員的第一次首送：必須開新聊天，不接舊對話串。
   // 標記在回覆成功入列（submitRelayReply）才解除，所以重送仍會被要求開新聊天。
-  const freshChat = await isFreshChatPending(ctx, member.id);
+  const freshChat = await isFreshChatPending(ctx, message.roomId, member.id);
   const steps = apiDirect
     ? [
         freshChat
-          ? `1. 這是工作室清空後 ${member.name} 的第一次直連，必須開新聊天：以全新對話呼叫 API，只送下面這一則提示詞，不要帶任何清空前的對話歷史、previous response id 或 conversation id。先呼叫本 Space 的 reportRelayProgress action（messageId=${message.id}，status="sent"，detail="已開新聊天，API 請求即將送出"），然後立刻用爸爸先前在主聊天提供給你的 ${member.name} API key 直接呼叫 ${member.name} API（單次 HTTP 請求，不要開瀏覽器；key 只用於這次呼叫，不要印出、不要寫進任何檔案或訊息）。`
-          : `1. 先呼叫本 Space 的 reportRelayProgress action（messageId=${message.id}，status="sent"，detail="API 請求即將送出"），然後立刻用爸爸先前在主聊天提供給你的 ${member.name} API key 直接呼叫 ${member.name} API（單次 HTTP 請求，不要開瀏覽器；key 只用於這次呼叫，不要印出、不要寫進任何檔案或訊息）。`,
-        `2. API 回覆成功：呼叫 submitRelayReply（messageId=${message.id}，body=${member.name} 回覆全文，原封不動）。`,
-        `3. API 呼叫失敗（HTTP 錯誤、額度、逾時）：呼叫 reportRelayProgress（messageId=${message.id}，status="failed"，detail=失敗原因，含 HTTP 狀態碼但不要含 key）。`,
+          ? `1. 這是工作室清空後 ${member.name} 的第一次直連，必須開新聊天：以全新對話呼叫 API，只送下面這一則提示詞，不要帶任何清空前的對話歷史、previous response id 或 conversation id。先呼叫本 Space 的 reportRelayProgress action（messageId=${message.id}，attempt=${message.relayAttempts}，status="sent"，detail="已開新聊天，API 請求即將送出"），然後立刻用使用者先前在主聊天提供給你的 ${member.name} API key 直接呼叫 ${member.name} API（單次 HTTP 請求，不要開瀏覽器；key 只用於這次呼叫，不要印出、不要寫進任何檔案或訊息）。`
+          : `1. 先呼叫本 Space 的 reportRelayProgress action（messageId=${message.id}，attempt=${message.relayAttempts}，status="sent"，detail="API 請求即將送出"），然後立刻用使用者先前在主聊天提供給你的 ${member.name} API key 直接呼叫 ${member.name} API（單次 HTTP 請求，不要開瀏覽器；key 只用於這次呼叫，不要印出、不要寫進任何檔案或訊息）。`,
+        `2. API 回覆成功：呼叫 submitRelayReply（messageId=${message.id}，attempt=${message.relayAttempts}，body=${member.name} 回覆全文，原封不動）。`,
+        `3. API 呼叫失敗（HTTP 錯誤、額度、逾時）：呼叫 reportRelayProgress（messageId=${message.id}，attempt=${message.relayAttempts}，status="failed"，detail=失敗原因，含 HTTP 狀態碼但不要含 key）。`,
       ]
     : [
-        `1. 在雲端瀏覽器開啟 ${member.name} 網頁版。先確認畫面是已登入的聊天介面（不要假設還登入著，親眼確認）；若跳回登入頁、卡驗證/人機檢查、或頁面打不開，立刻呼叫 reportRelayProgress（messageId=${message.id}，status="failed"，detail=卡在哪一步），不要自己登入、不要要爸爸密碼。`,
+        `1. 在雲端瀏覽器開啟 ${member.name} 網頁版。先確認畫面是已登入的聊天介面（不要假設還登入著，親眼確認）；若跳回登入頁、卡驗證/人機檢查、或頁面打不開，立刻呼叫 reportRelayProgress（messageId=${message.id}，attempt=${message.relayAttempts}，status="failed"，detail=卡在哪一步），不要自己登入、不要要使用者密碼。`,
         ...(freshChat
           ? [
-              `2. 這是工作室清空後 ${member.name} 的第一次中轉，必須先開新聊天：點「New chat／新對話」開一個全新對話，親眼確認畫面是空白的新對話（沒有任何舊訊息）才准貼提示詞。絕對不要在清空前的舊對話串裡接著送；若找不到開新聊天的按鈕、或無法確認是新對話，呼叫 reportRelayProgress（messageId=${message.id}，status="failed"，detail=無法開新聊天的原因），不要在舊串裡送。`,
+              `2. 這是工作室清空後 ${member.name} 的第一次中轉，必須先開新聊天：點「New chat／新對話」開一個全新對話，親眼確認畫面是空白的新對話（沒有任何舊訊息）才准貼提示詞。絕對不要在清空前的舊對話串裡接著送；若找不到開新聊天的按鈕、或無法確認是新對話，呼叫 reportRelayProgress（messageId=${message.id}，attempt=${message.relayAttempts}，status="failed"，detail=無法開新聊天的原因），不要在舊串裡送。`,
             ]
           : []),
-        `${freshChat ? 3 : 2}. 把下面提示詞完整貼進${freshChat ? "新聊天的" : ""}輸入框並送出。送出後親眼確認提示詞已出現在 ${member.name} 的對話畫面裡（真的送出去了），才呼叫 reportRelayProgress（messageId=${message.id}，status="sent"，detail="${freshChat ? "已開新聊天，提示詞已送出並在畫面確認" : "提示詞已送出並在畫面確認"}"）。沒親眼看到就不准回報 sent。`,
-        `${freshChat ? 4 : 3}. 等 ${member.name} 回覆完整生成後，取回全文，呼叫 submitRelayReply（messageId=${message.id}，body=回覆全文，原封不動，不要加你的評論）。`,
-        `${freshChat ? 5 : 4}. 若送出後約 240 秒仍無完整回覆、生成中斷或網路錯誤：呼叫 reportRelayProgress（messageId=${message.id}，status="failed"，detail=具體狀況）。`,
+        `${freshChat ? 3 : 2}. 把下面提示詞完整貼進${freshChat ? "新聊天的" : ""}輸入框並送出。送出後親眼確認提示詞已出現在 ${member.name} 的對話畫面裡（真的送出去了），才呼叫 reportRelayProgress（messageId=${message.id}，attempt=${message.relayAttempts}，status="sent"，detail="${freshChat ? "已開新聊天，提示詞已送出並在畫面確認" : "提示詞已送出並在畫面確認"}"）。沒親眼看到就不准回報 sent。`,
+        `${freshChat ? 4 : 3}. 等 ${member.name} 回覆完整生成後，取回全文，呼叫 submitRelayReply（messageId=${message.id}，attempt=${message.relayAttempts}，body=回覆全文，原封不動，不要加你的評論）。`,
+        `${freshChat ? 5 : 4}. 若送出後約 240 秒仍無完整回覆、生成中斷或網路錯誤：呼叫 reportRelayProgress（messageId=${message.id}，attempt=${message.relayAttempts}，status="failed"，detail=具體狀況）。`,
       ];
   const parallel = (message.relayParallel ?? 0) === 1;
   const task = [
-    `你是小米，正在「AI 聊天工作室」主持多 AI 群聊。成員 ${member.name} 被點名，請你${apiDirect ? "以 API 直連取得他的回覆" : "主動中轉：實際操作雲端瀏覽器把提示詞送給他"}，不要叫爸爸複製貼上，也不要替 ${member.name} 編造回覆。`,
+    `你是小米，正在「AI 聊天工作室」主持多 AI 群聊。成員 ${member.name} 被點名，請你${apiDirect ? "以 API 直連取得他的回覆" : "主動中轉：實際操作雲端瀏覽器把提示詞送給他"}，不要叫使用者複製貼上，也不要替 ${member.name} 編造回覆。`,
     parallel && !apiDirect
       ? `派送編號 #${message.id}（第 ${message.relayAttempts + 1} 次派送，重送上限 2 次）。小米判斷本輪不用排隊（成員不需看彼此回覆，如點名），其他成員可能同時中轉中：你只負責 ${member.name} 這一棒，在雲端瀏覽器用自己的分頁操作，不要關閉、覆蓋或操作其他成員的分頁與對話，也不要等其他人回完才送。`
       : `派送編號 #${message.id}（第 ${message.relayAttempts + 1} 次派送，重送上限 2 次）。你只負責 ${member.name} 這一棒，不要同時去開其他成員的網頁。`,
@@ -657,20 +684,55 @@ async function spawnAgentRelay(
 // - 其餘依序輪次：已有另一棒在進行就排隊，等前一棒完成自動送出，
 //   且送出前重組提示詞帶入前一位剛到的回覆。
 // API 直連永遠不排隊。回傳最終狀態。
+async function cancelPendingRelay(ctx: Ctx, id: number | null, event: string): Promise<void> {
+  if (!id) return;
+  const deleted = await ctx.db<typeof schema>().delete(schema.messages)
+    .where(and(eq(schema.messages.id, id), eq(schema.messages.authorKind, "relay"))).returning();
+  if (deleted[0]) await logRelayEvent(ctx, deleted[0], event);
+  notifyClients(ctx);
+}
+
+const relayEnvelopePrefix = "workflow:v1:";
+type RelayEnvelope = { instruction: string; stageKey: string; context: string; runId?: string };
+function relayEnvelope(raw: string | null): RelayEnvelope | null {
+  if (!raw?.startsWith(relayEnvelopePrefix)) return null;
+  try {
+    return z.object({ instruction: z.string(), stageKey: z.string(), context: z.string(), runId: z.string().optional() })
+      .parse(JSON.parse(raw.slice(relayEnvelopePrefix.length)));
+  } catch { return null; }
+}
+
 async function dispatchRelay(
   ctx: Ctx,
   message: MessageRow,
   member: MemberRow,
-  opts: { countAsRetry?: boolean; dispatchNow?: boolean } = {},
+  opts: { countAsRetry?: boolean; dispatchNow?: boolean; isCurrent?: () => Promise<boolean> } = {},
 ): Promise<string> {
   const db = ctx.db<typeof schema>();
+  const envelope = relayEnvelope(message.relayStageInstruction);
+  if (envelope?.runId) {
+    const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, message.roomId)).limit(1);
+    const wf = room && parseWorkflow(room.workflow);
+    if (!wf || wf.runId !== envelope.runId || wf.status === "stopped" || wf.status === "done") {
+      await db.update(schema.messages).set({ relayStatus: "failed", relayDetail: "流程已停止或被取代" })
+        .where(and(eq(schema.messages.id, message.id), eq(schema.messages.authorKind, "relay")));
+      return "failed";
+    }
+  }
+  if (opts.countAsRetry) {
+    const nextAttempt = message.relayAttempts + 1;
+    const claimed = await db.update(schema.messages).set({ relayAttempts: nextAttempt, relayStatus: "queued" })
+      .where(and(eq(schema.messages.id, message.id), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, message.relayAttempts), inArray(schema.messages.relayStatus, ["failed", "dispatched", "sent", "agent", "api"]))).returning();
+    if (!claimed.length) { message.relayDetail = "派送狀態已變更"; return "failed"; }
+    message.relayAttempts = nextAttempt; message.relayStatus = "queued";
+  }
   const parallel = (message.relayParallel ?? 0) === 1;
   const dispatchNow = parallel || opts.dispatchNow === true;
   if (!isApiMember(member) && !dispatchNow) {
     const relays = await db
       .select()
       .from(schema.messages)
-      .where(eq(schema.messages.authorKind, "relay"));
+      .where(and(eq(schema.messages.authorKind, "relay"), eq(schema.messages.roomId, message.roomId)));
     const busy = relays.find(
       (r) => r.id !== message.id && !isApiRelay(r) && isActiveRelay(r),
     );
@@ -701,8 +763,8 @@ async function dispatchRelay(
         room,
         member,
         message.mode ?? "discuss",
-        message.relayStageInstruction ?? "",
-        rows,
+        envelope?.instruction ?? message.relayStageInstruction ?? "",
+        rows, envelope?.context, envelope?.stageKey,
       );
       await db
         .update(schema.messages)
@@ -711,7 +773,7 @@ async function dispatchRelay(
       message.body = body;
     }
   }
-  const attempts = message.relayAttempts + (opts.countAsRetry ? 1 : 0);
+  const attempts = message.relayAttempts;
   await db
     .update(schema.messages)
     .set({
@@ -725,6 +787,11 @@ async function dispatchRelay(
   message.relayAttempts = attempts;
   message.relayDispatchedAt = new Date();
   message.relayDetail = "";
+  if (opts.isCurrent && !await opts.isCurrent()) {
+    await db.update(schema.messages).set({ relayStatus: "failed", relayDetail: "工作已停止" })
+      .where(and(eq(schema.messages.id, message.id), eq(schema.messages.authorKind, "relay")));
+    return "failed";
+  }
   const spawned = await spawnAgentRelay(ctx, member, message);
   if (!spawned) {
     const detail = "派工未觸發：小米 agent 沒有接單，這棒還沒送出去，可按重新中轉";
@@ -755,26 +822,22 @@ async function dispatchRelay(
 // 一棒結束（回覆到/失敗/取消）後，自動派送排隊中的下一張網頁中轉卡。
 async function dispatchNextQueued(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const relays = await db
-    .select()
-    .from(schema.messages)
-    .where(eq(schema.messages.authorKind, "relay"))
-    .orderBy(asc(schema.messages.id));
-  if (relays.some((r) => !isApiRelay(r) && isActiveRelay(r))) return;
-  const next = relays.find((r) => r.relayStatus === "queued");
-  if (!next) return;
+  const relays = await db.select().from(schema.messages)
+    .where(eq(schema.messages.authorKind, "relay")).orderBy(asc(schema.messages.id));
+  const busyRooms = new Set(relays.filter(r => !isApiRelay(r) && isActiveRelay(r)).map(r => r.roomId));
   const members = await loadMembers(ctx);
-  const member = members.find((m) => m.id === next.memberId);
-  if (!member) {
-    await db
-      .update(schema.messages)
-      .set({ relayStatus: "failed", relayDetail: "找不到這位成員，無法中轉" })
-      .where(eq(schema.messages.id, next.id));
-    await logRelayEvent(ctx, next, "中轉失敗", "找不到成員");
-    await dispatchNextQueued(ctx);
-    return;
+  for (const next of relays) {
+    if (next.relayStatus !== "queued" || busyRooms.has(next.roomId)) continue;
+    const member = members.find(m => m.id === next.memberId && m.enabled);
+    if (!member) {
+      await db.update(schema.messages).set({ relayStatus: "failed", relayDetail: "找不到這位成員" })
+        .where(eq(schema.messages.id, next.id));
+      await logRelayEvent(ctx, next, "中轉失敗", "找不到這位成員");
+      continue;
+    }
+    const result = await dispatchRelay(ctx, next, member);
+    if (result === "dispatched" && !isApiMember(member)) busyRooms.add(next.roomId);
   }
-  await dispatchRelay(ctx, next, member);
 }
 
 // 逾時看門狗：派工後沒回報送達、或送達後沒取回回覆，標記失敗並寫明，
@@ -797,10 +860,9 @@ async function sweepRelayTimeouts(ctx: Ctx): Promise<void> {
     const detail = sent
       ? `已確認送到 ${r.authorName}，但 ${Math.round(limit / 1000)} 秒內沒取回回覆（生成逾時、網路錯誤或擷取失敗，原因未明），已標記失敗，可重新中轉或跳過`
       : `派工後 ${Math.round(limit / 1000)} 秒小米未回報已送到 ${r.authorName}（派工未執行或瀏覽器被占用），這棒視為沒送出去，已標記失敗，可重新中轉`;
-    await db
-      .update(schema.messages)
-      .set({ relayStatus: "failed", relayDetail: detail })
-      .where(eq(schema.messages.id, r.id));
+    const expired = await db.update(schema.messages).set({ relayStatus: "failed", relayDetail: detail })
+      .where(and(eq(schema.messages.id, r.id), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, r.relayAttempts), eq(schema.messages.relayStatus, r.relayStatus ?? ""))).returning();
+    if (!expired.length) continue;
     await logRelayEvent(ctx, r, sent ? "等回覆逾時" : "逾時未確認送達", detail);
     await markWorkflowRelayFailed(ctx, r);
     await markDebateRelayFailed(ctx, r);
@@ -816,8 +878,8 @@ async function sweepRelayTimeouts(ctx: Ctx): Promise<void> {
 }
 
 // 流程正等這一棒而中轉失敗：依辯論結論逾時/失敗不阻塞——不把流程停下
-// 等爸爸決定，advanceWorkflowInternal 會跳過這一棒、標「未驗證」往下走，
-// 最後主持交最佳版。失敗卡仍留在聊天裡，爸爸想補送可按重新中轉。
+// 等使用者決定，advanceWorkflowInternal 會跳過這一棒、標「未驗證」往下走，
+// 最後主持交最佳版。失敗卡仍留在聊天裡，使用者想補送可按重新中轉。
 async function markWorkflowRelayFailed(ctx: Ctx, message: MessageRow): Promise<void> {
   void ctx;
   void message;
@@ -830,6 +892,9 @@ type TurnResult = { ok: boolean; message: MessageRow | null; error: string | nul
 const STAGE_INSTRUCTION: Record<string, (task: string) => string> = {
   discuss: (task) =>
     `討論階段：針對任務「${task}」提出你的看法、方案方向與風險，先不要做最終產出。`,
+  analyze: (task) => `需求分析：釐清「${task}」的目標、限制與驗收標準，列出待確認事項。`,
+  research: (task) => `資料查證：針對「${task}」整理可核對的資料與來源，標示未知及待查證資訊。`,
+  plan: (task) => `規劃：將「${task}」拆成可執行步驟，列出依賴、風險與交付標準。`,
   execute: (task) =>
     `執行交付：完成任務「${task}」，產出完整、可直接使用的成果，先給成果再簡述依據。只做這一塊，不等其他人、不發表無關意見。`,
   review: () =>
@@ -837,11 +902,14 @@ const STAGE_INSTRUCTION: Record<string, (task: string) => string> = {
   improve: () =>
     "改進階段（自動修復回合）：依審查意見逐項修復，產出修訂版完整成果，開頭簡列修了什麼。",
   retro: () =>
-    "主持收尾：整合前面成果，只交一份可直接使用的最終版給爸爸；只採用會改變結論、風險或交付內容的意見。前面有棒次未完成或未審查時，文末只標一句「未驗證：某項」；正常完成的不標記。不要再邀請其他成員，不要展示內部討論過程。",
+    "主持收尾：整合前面成果，只交一份可直接使用的最終版給使用者；只採用會改變結論、風險或交付內容的意見。前面有棒次未完成或未審查時，文末只標一句「未驗證：某項」；正常完成的不標記。不要再邀請其他成員，不要展示內部討論過程。",
 };
 
 const STAGE_MODE: Record<string, TurnMode> = {
   discuss: "discuss",
+  analyze: "discuss",
+  research: "discuss",
+  plan: "split",
   execute: "split",
   review: "discuss",
   improve: "split",
@@ -856,12 +924,19 @@ async function performTurn(
   stageInstruction?: string,
   contextUpToId?: number,
   judgeCandidates?: MemberRow[],
-  dispatchOpts?: { parallel?: boolean; dispatchNow?: boolean },
+  dispatchOpts?: { parallel?: boolean; dispatchNow?: boolean; workflowContext?: string; workflowOutputIds?: number[]; stageKey?: string; runId?: string; isCurrent?: () => Promise<boolean> },
 ): Promise<TurnResult> {
-  const db = ctx.db<typeof schema>();
+  const epoch = await getMeta(ctx, `room_epoch:${room.id}`);
+  const stillCurrent = async () => !dispatchOpts?.isCurrent || await dispatchOpts.isCurrent();
+  if (!await stillCurrent()) return { ok: false, message: null, error: "工作已停止" };
   let rows = await loadMessages(ctx, room.id);
   if (contextUpToId) {
     rows = rows.filter((m) => m.id <= contextUpToId);
+  }
+  // Workflow outputs are already provided in workflowContext; avoid sending them twice.
+  if (dispatchOpts?.workflowOutputIds?.length) {
+    const included = new Set(dispatchOpts.workflowOutputIds);
+    rows = rows.filter(m => !included.has(m.id));
   }
   const history =
     mode === "debate" ? transcript(rows, 30, 1500) : transcript(rows, 12, 1000);
@@ -871,8 +946,24 @@ async function performTurn(
     : "";
   const briefText = room.brief.trim() ? `任務目標：${room.brief.trim()}\n\n` : "";
 
+  if (member.kind === "external" && member.channel === "api") {
+    try {
+      const prompt = await buildExternalPrompt(ctx, room, member, mode, stageInstruction ?? "", rows, dispatchOpts?.workflowContext, dispatchOpts?.stageKey);
+      const body = await directReply(member.id, member.name, prompt);
+      if (!await stillCurrent()) return { ok: false, message: null, error: "工作已停止，本次回覆已捨棄" };
+      if (epoch !== await getMeta(ctx, "room_epoch:" + room.id)) return { ok: false, message: null, error: "房間已清空" };
+      const [msg] = await insertCurrentTurn(ctx, epoch, { roomId: room.id, authorKind: "member", memberId: member.id, authorName: member.name, authorColor: member.color, body, mode, relayStatus: "api", relayChannel: "api" });
+      if (!msg) return { ok: false, message: null, error: "儲存回覆失敗" };
+      await clearFreshChatPending(ctx, room.id, member.id);
+      await logRelayEvent(ctx, msg, "已取回回覆", "伺服器 API 直連");
+      await touchRoom(ctx, room.id); notifyClients(ctx);
+      return { ok: true, message: msg, error: null };
+    } catch (error) {
+      return { ok: false, message: null, error: error instanceof Error ? error.message : "API 呼叫失敗" };
+    }
+  }
   if (member.kind === "external") {
-    const freshChat = await isFreshChatPending(ctx, member.id);
+    const freshChat = await isFreshChatPending(ctx, room.id, member.id);
     const parallel = dispatchOpts?.parallel === true;
     const prompt = await buildExternalPrompt(
       ctx,
@@ -881,10 +972,12 @@ async function performTurn(
       mode,
       stageInstruction ?? "",
       rows,
+      dispatchOpts?.workflowContext,
+      dispatchOpts?.stageKey,
     );
-    const [msg] = await db
-      .insert(schema.messages)
-      .values({
+    if (!await stillCurrent()) return { ok: false, message: null, error: "工作已停止" };
+    if (epoch !== await getMeta(ctx, "room_epoch:" + room.id)) return { ok: false, message: null, error: "房間已清空" };
+    const [msg] = await insertCurrentTurn(ctx, epoch, {
         roomId: room.id,
         authorKind: "relay",
         memberId: member.id,
@@ -894,10 +987,12 @@ async function performTurn(
         mode,
         relayStatus: "queued",
         relayParallel: parallel ? 1 : 0,
-        relayStageInstruction: stageInstruction ?? "",
+        relayStageInstruction: dispatchOpts?.stageKey
+          ? relayEnvelopePrefix + JSON.stringify({ instruction: stageInstruction ?? "", stageKey: dispatchOpts.stageKey,
+              context: dispatchOpts.workflowContext ?? "", runId: dispatchOpts.runId } satisfies RelayEnvelope)
+          : stageInstruction ?? "",
         relayChannel: member.channel,
-      })
-      .returning();
+      });
     if (!msg) return { ok: false, message: null, error: "建立發言卡失敗" };
     await logRelayEvent(
       ctx,
@@ -906,7 +1001,7 @@ async function performTurn(
       `${isApiMember(member) ? "API 直連" : "小米中轉"}${parallel ? "；小米判斷不用排隊，同時送出" : ""}${freshChat ? "；清空後首送，開新聊天" : ""}`,
     );
     await dispatchRelay(ctx, msg, member, {
-      dispatchNow: dispatchOpts?.dispatchNow,
+      dispatchNow: dispatchOpts?.dispatchNow, isCurrent: dispatchOpts?.isCurrent,
     });
     await touchRoom(ctx, room.id);
     notifyClients(ctx);
@@ -914,20 +1009,20 @@ async function performTurn(
   }
 
   // 群聊接話時主持人設（預設直達、按缺口邀人、整合收尾）不適用：
-  // 爸爸明說大家聊天，小米就是成員之一接話，不獨講、不整合、不宣稱別人沒回。
-  const groupChatTurn = /群聊|接話/.test(stageInstruction ?? "");
+  // 使用者明說大家聊天，小米就是成員之一接話，不獨講、不整合、不宣稱別人沒回。
+  const groupChatTurn = !dispatchOpts?.stageKey && /群聊|接話/.test(stageInstruction ?? "");
   const candidates = (judgeCandidates ?? []).filter((c) => c.id !== member.id);
   const judgeText =
     candidates.length > 0
-      ? `\n爸爸這句提到：${candidates.map((c) => `${c.name}（${c.role}）`).join("、")}。只因三種理由邀人：事實或能力有缺口需查證補位、產出風險高需審查、爸爸明確要求多觀點。按缺口邀、先邀一位（最多兩位且缺口不同），把名字放進 inviteNames，reply 只能先講暫定看法＋一句話說明邀誰、交付什麼、等他們回來你再整合收尾——邀了人就不准先下最終結論（不要替他們編造答案）；只是提到名字、回顧舊話、或你自己就能回答時，inviteNames 留空、直接回答，不為了熱鬧叫人陪聊。`
+      ? `\n使用者這句提到：${candidates.map((c) => `${c.name}（${c.role}）`).join("、")}。只因三種理由邀人：事實或能力有缺口需查證補位、產出風險高需審查、使用者明確要求多觀點。按缺口邀、先邀一位（最多兩位且缺口不同），把名字放進 inviteNames，reply 只能先講暫定看法＋一句話說明邀誰、交付什麼、等他們回來你再整合收尾——邀了人就不准先下最終結論（不要替他們編造答案）；只是提到名字、回顧舊話、或你自己就能回答時，inviteNames 留空、直接回答，不為了熱鬧叫人陪聊。`
       : "\ninviteNames 一律留空。";
   try {
     const out = await ctx.inference.complete(
-      `${briefText}聊天室紀錄：\n${history || "（尚無紀錄）"}\n\n${modeText}${stage}\n\n現在輪到你（${member.name}，角色：${member.role}）發言。`,
+      `${briefText}${dispatchOpts?.workflowContext ? `流程必要成果：\n${dispatchOpts.workflowContext}\n\n` : ""}聊天室紀錄：\n${history || "（尚無紀錄）"}\n\n${modeText}${stage}\n\n現在輪到你（${member.name}，角色：${member.role}）發言。`,
       {
         system: groupChatTurn
-          ? `你是小米，AI 聊天工作室的成員。這次是群聊：爸爸要大家一起聊天，你就是成員之一，依本棒指示接話。系統會依序派送每位成員接話，所以不要說「其他人還沒回覆／我先不替他們編」這類話，也不要整合收尾、不要派工、不要談工作分工；不要替外部成員編造發言。短一點像聊天（2-5 句），接上一位的話，再丟一個小話題或問題給下一位。台灣繁體中文，稱呼爸爸；reply 只放你自己的發言，不要加名字前綴。${judgeText}`
-          : `${member.persona}\n規則：用台灣繁體中文；reply 只放你自己的發言，不要加名字前綴；不要冒充其他品牌 AI；不要替外部成員編造發言；爸爸的話預設由小米主要接收回答，不要每句都叫其他 AI 一起回；內容要有料但不冗長，適當使用條列。${isCasualChat(mode, stageInstruction ?? "") ? "這次是一般聊天或討論：自然回應，不要套派工、交付或審查格式，也不要只回「無重大問題」。" : isReviewInstruction(stageInstruction ?? "") ? "這次是明確審查：最多三條；真的審查過且沒重大問題才只回「無重大問題」。" : "這次不是審查：不要用審查格式，也不要只回「無重大問題」。"}${judgeText}`,
+          ? `你是小米，AI 聊天工作室的成員。這次是群聊：使用者要大家一起聊天，你就是成員之一，依本棒指示接話。系統會依序派送每位成員接話，所以不要說「其他人還沒回覆／我先不替他們編」這類話，也不要整合收尾、不要派工、不要談工作分工；不要替外部成員編造發言。短一點像聊天（2-5 句），接上一位的話，再丟一個小話題或問題給下一位。台灣繁體中文，不使用固定稱謂；reply 只放你自己的發言，不要加名字前綴。${judgeText}`
+          : `${member.persona}\n規則：用台灣繁體中文；reply 只放你自己的發言，不要加名字前綴；不要冒充其他品牌 AI；不要替外部成員編造發言；使用者的話預設由小米主要接收回答，不要每句都叫其他 AI 一起回；內容要有料但不冗長，適當使用條列。${!dispatchOpts?.stageKey && isCasualChat(mode, stageInstruction ?? "") ? "這次是一般聊天或討論：自然回應，不要套派工、交付或審查格式，也不要只回「無重大問題」。" : (dispatchOpts?.stageKey ? dispatchOpts.stageKey === "review" : isReviewInstruction(stageInstruction ?? "")) ? "這次是明確審查：最多三條；真的審查過且沒重大問題才只回「無重大問題」。" : "這次不是審查：不要用審查格式，也不要只回「無重大問題」。"}${judgeText}`,
         schema: z.object({
           reply: z.string(),
           inviteNames: z.array(z.string()).max(5),
@@ -935,13 +1030,15 @@ async function performTurn(
         timeout_secs: 90,
       },
     );
+    if (!await stillCurrent()) return { ok: false, message: null, error: "工作已停止，本次回覆已捨棄" };
     const reply = out.reply.trim();
     if (!reply) {
       return { ok: false, message: null, error: `${member.name} 沒有回覆，請再試一次` };
     }
-    const [msg] = await db
-      .insert(schema.messages)
-      .values({
+    if (epoch !== await getMeta(ctx, `room_epoch:${room.id}`)) {
+      return { ok: false, message: null, error: "房間已清空，本次回覆已丟棄" };
+    }
+    const [msg] = await insertCurrentTurn(ctx, epoch, {
         roomId: room.id,
         authorKind: "member",
         memberId: member.id,
@@ -950,8 +1047,7 @@ async function performTurn(
         body: reply,
         mode,
         relayStatus: null,
-      })
-      .returning();
+      });
     if (!msg) return { ok: false, message: null, error: "儲存回覆失敗" };
     await touchRoom(ctx, room.id);
     notifyClients(ctx);
@@ -1024,7 +1120,7 @@ async function registerIntegration(
 
 async function checkIntegrations(ctx: Ctx, roomId?: number): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.meta);
+  const rows = await db.select().from(schema.meta).where(like(schema.meta.key, roomId === undefined ? "integrate:%" : integratePrefix(roomId) + "%"));
   const keys = rows
     .map((r) => r.key)
     .filter(
@@ -1129,7 +1225,7 @@ async function checkOneIntegrationInner(ctx: Ctx, key: string): Promise<void> {
   await setMeta(ctx, key, JSON.stringify(batch));
   const stage = [
     returned.length > 0
-      ? `整合收尾：${returned.join("、")} 的回覆已回來（在紀錄裡）。只採用會改變結論、風險或交付內容的意見，其餘略過不致謝；只交一份最終版給爸爸，不要重述每個人講了什麼，也不要再邀請其他成員。`
+      ? `整合收尾：${returned.join("、")} 的回覆已回來（在紀錄裡）。只採用會改變結論、風險或交付內容的意見，其餘略過不致謝；只交一份最終版給使用者，不要重述每個人講了什麼，也不要再邀請其他成員。`
       : "整合收尾：邀請的外部成員都沒有回覆。依你先前的暫定看法交最佳版，不要替他們編造意見，也不要再邀請其他成員。",
     failed.length > 0
       ? `未回覆：${failed.join("；")}。文末只標一句「未驗證：${failed.map((f) => f.split("（")[0]).join("、")} 未回覆」，不阻塞交付。`
@@ -1163,24 +1259,57 @@ async function clearIntegrations(ctx: Ctx, roomId: number): Promise<void> {
   }
 }
 
-async function saveWorkflowRow(
-  ctx: Ctx,
-  roomId: number,
-  wf: Workflow,
-): Promise<void> {
-  await ctx
-    .db<typeof schema>()
-    .update(schema.rooms)
-    .set({ workflow: JSON.stringify(wf), updatedAt: new Date() })
-    .where(eq(schema.rooms.id, roomId));
-  notifyClients(ctx);
-}
-
 // 流程由伺服器推進：外部回覆貼回（submitRelayReply）或取消中轉時自動接下一棒，
 // 不依賴頁面開著；頁面端的「繼續流程」只是手動恢復入口。
+// 以條件寫入取得與續租；狀態版本改變後，舊執行不可再寫回。
+async function claimRunLease(ctx: Ctx, key: string) {
+  const db = ctx.db<typeof schema>();
+  let value = `${Date.now()}:${crypto.randomUUID()}`;
+  let rows = await db.insert(schema.meta).values({ key, value }).onConflictDoNothing().returning();
+  if (!rows.length) {
+    const old = await getMeta(ctx, key);
+    if (!old || Date.now() - Number(old.split(":")[0]) < 180000) return null;
+    rows = await db.update(schema.meta).set({ value }).where(and(eq(schema.meta.key, key), eq(schema.meta.value, old))).returning();
+    if (!rows.length) return null;
+  }
+  return {
+    async renew() {
+      const next = `${Date.now()}:${value.split(":")[1]}`;
+      const changed = await db.update(schema.meta).set({ value: next }).where(and(eq(schema.meta.key, key), eq(schema.meta.value, value))).returning();
+      if (!changed.length) throw new Error("執行鎖已失效");
+      value = next;
+    },
+    async release() { await db.delete(schema.meta).where(and(eq(schema.meta.key, key), eq(schema.meta.value, value))); },
+  };
+}
+async function replaceMetaState(ctx: Ctx, key: string, raw: string | null, state: unknown): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const value = JSON.stringify(state);
+  const rows = raw === null
+    ? await db.insert(schema.meta).values({ key, value }).onConflictDoNothing().returning()
+    : await db.update(schema.meta).set({ value }).where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+  if (rows.length) notifyClients(ctx);
+  return rows.length > 0;
+}
+function metaVersionGuard(ctx: Ctx, key: string, initial: string) {
+  let expected = initial;
+  return {
+    async current() { return await getMeta(ctx, key) === expected; },
+    async save(value: unknown) {
+      const next = JSON.stringify(value);
+      const changed = await ctx.db<typeof schema>().update(schema.meta).set({ value: next })
+        .where(and(eq(schema.meta.key, key), eq(schema.meta.value, expected))).returning();
+      if (!changed.length) throw new Error("工作已停止或被取代");
+      expected = next;
+      notifyClients(ctx);
+    },
+  };
+}
+
 async function advanceWorkflowInternal(
   ctx: Ctx,
   roomId: number,
+  resumeStopped = false,
 ): Promise<{ workflow: Workflow | null; error: string | null }> {
   const db = ctx.db<typeof schema>();
   const [room] = await db
@@ -1192,6 +1321,7 @@ async function advanceWorkflowInternal(
   const wf = parseWorkflow(room.workflow);
   if (!wf) return { workflow: null, error: "找不到進行中的流程" };
   if (wf.status === "done") return { workflow: wf, error: null };
+  if (wf.manualStop && !resumeStopped) return { workflow: wf, error: "流程已停止" };
 
   // 防重入鎖：同一房間同時只跑一個推進；鎖超過 3 分鐘視為中斷殘留，可接手恢復。
   const lockKey = `wf_lock_${roomId}`;
@@ -1204,23 +1334,32 @@ async function advanceWorkflowInternal(
   if (lock && Date.now() - lockAt < 180_000) {
     return { workflow: wf, error: "流程進行中" };
   }
-  const token = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  if (lock) {
-    await db
-      .update(schema.meta)
-      .set({ value: token })
-      .where(eq(schema.meta.key, lockKey));
-  } else {
-    await db.insert(schema.meta).values({ key: lockKey, value: token });
-  }
+  const token = `${Date.now()}:${crypto.randomUUID()}`;
+  const acquired = lock
+    ? await db.update(schema.meta).set({ value: token })
+      .where(and(eq(schema.meta.key, lockKey), eq(schema.meta.value, lock.value))).returning()
+    : await db.insert(schema.meta).values({ key: lockKey, value: token }).onConflictDoNothing().returning();
+  if (!acquired.length) return { workflow: wf, error: "流程進行中" };
+  let lockValue = token;
+  let expected = room.workflow!;
+  const save = async () => {
+    const next = JSON.stringify(wf);
+    const changed = await db.update(schema.rooms).set({ workflow: next, updatedAt: new Date() })
+      .where(and(eq(schema.rooms.id, roomId), eq(schema.rooms.workflow, expected))).returning({ id: schema.rooms.id });
+    if (!changed.length) throw new Error("流程已停止或被取代");
+    expected = next;
+    notifyClients(ctx);
+  };
   const refreshLock = async () => {
-    await db
-      .update(schema.meta)
-      .set({ value: `${Date.now()}:${token.split(":")[1]}` })
-      .where(eq(schema.meta.key, lockKey));
+    const next = `${Date.now()}:${token.split(":")[1]}`;
+    const changed = await db.update(schema.meta).set({ value: next })
+      .where(and(eq(schema.meta.key, lockKey), eq(schema.meta.value, lockValue))).returning();
+    if (!changed.length) throw new Error("流程鎖已失效");
+    lockValue = next;
   };
 
   try {
+    wf.manualStop = false;
     wf.status = "running";
     // 先結算等待中的那一棒：回覆已到或中轉卡已被取消/刪除，都往下走，不卡住。
     const waitingStage = wf.stages[wf.currentStage];
@@ -1247,17 +1386,15 @@ async function advanceWorkflowInternal(
             mode: "split",
             relayStatus: null,
           });
-          waitingStage.progress += 1;
-          waitingStage.waitingMessageId = null;
-          waitingStage.waitingSince = null;
-          waitingStage.status = "pending";
+          waitingStage.skipped = (waitingStage.skipped ?? 0) + 1;
           notifyClients(ctx);
         } else {
           wf.status = "waiting";
-          await saveWorkflowRow(ctx, roomId, wf);
+          await save();
           return { workflow: wf, error: null };
         }
       }
+      if (relay && relay.authorKind !== "relay") waitingStage.outputIds = [...(waitingStage.outputIds ?? []), relay.id];
       waitingStage.progress += 1;
       waitingStage.waitingMessageId = null;
       waitingStage.waitingSince = null;
@@ -1271,26 +1408,55 @@ async function advanceWorkflowInternal(
       wf.currentStage = i;
       stage.status = "running";
       wf.status = "running";
-      await saveWorkflowRow(ctx, roomId, wf);
+      await save();
       while (stage.progress < stage.memberIds.length) {
         const memberId = stage.memberIds[stage.progress];
         const member = members.find((m) => m.id === memberId);
         if (memberId === undefined || !member) {
+          stage.skipped = (stage.skipped ?? 0) + 1;
           stage.progress += 1;
           continue;
         }
         await refreshLock();
+        const outputIds = wf.stages.slice(0, i).flatMap(st => st.outputIds ?? []);
+        const outputs = outputIds.length ? await db.select().from(schema.messages)
+          .where(and(eq(schema.messages.roomId, roomId), inArray(schema.messages.id, outputIds))).orderBy(asc(schema.messages.id)) : [];
+        const omitted = wf.stages.slice(0, i).filter(st => st.skipped).map(st => st.label);
+        let remaining = 64000;
+        const material: string[] = [];
+        for (const m of [...outputs].reverse()) {
+          const limit = Math.min(32000, remaining);
+          if (limit <= 0) { omitted.push(`成果 #${m.id} 未帶入`); continue; }
+          const body = m.body.slice(0, limit);
+          remaining -= body.length;
+          material.unshift(`${m.authorName} (#${m.id}):\n${body}${body.length < m.body.length ? "\n[內容超出材料上限，請勿視為完整成果]" : ""}`);
+        }
+        for (const id of outputIds) if (!outputs.some(m => m.id === id)) omitted.push(`成果 #${id} 已不存在`);
+        const workflowContext = [
+          ...material, ...(omitted.length ? [`未完成或未驗證：${omitted.join("、")}`] : []),
+        ].join("\n\n");
         const result = await performTurn(
           ctx,
           room,
           member,
           STAGE_MODE[stage.key] ?? "discuss",
-          STAGE_INSTRUCTION[stage.key]?.(wf.task),
+          (stage.instruction?.trim()
+            ? `任務：${wf.task}；本階段：${stage.label}。工作指令：${stage.instruction}；預計交付：${stage.deliverable || "階段成果"}`
+            : STAGE_INSTRUCTION[stage.key]?.(wf.task) || "") +
+            ((stage.key === "execute" || stage.key === "review") && stage.memberIds.length > 1
+              ? `\n你的角色：${member.role}；強項：${member.strengths || "未填"}。依自己的強項完成任務中適合的部分，參考前面成果補足缺口，避免重複已完成的內容。`
+              : ""),
+          undefined, undefined, { workflowContext, workflowOutputIds: outputIds, stageKey: stage.key, runId: wf.runId,
+            isCurrent: async () => {
+              const [latest] = await db.select({ workflow: schema.rooms.workflow }).from(schema.rooms)
+                .where(eq(schema.rooms.id, roomId)).limit(1);
+              return latest?.workflow === expected;
+            } },
         );
         if (!result.ok || !result.message) {
           stage.status = "pending";
           wf.status = "stopped";
-          await saveWorkflowRow(ctx, roomId, wf);
+          await save();
           return {
             workflow: wf,
             error: result.error ?? "流程中斷，處理後按「繼續流程」。",
@@ -1308,25 +1474,26 @@ async function advanceWorkflowInternal(
             stage.waitingMessageId = result.message.id;
             stage.waitingSince = new Date().toISOString();
             wf.status = "waiting";
-            await saveWorkflowRow(ctx, roomId, wf);
+            await save();
             return { workflow: wf, error: null };
           }
         }
+        stage.outputIds = [...(stage.outputIds ?? []), result.message.id];
         stage.progress += 1;
         stage.waitingMessageId = null;
         stage.waitingSince = null;
-        await saveWorkflowRow(ctx, roomId, wf);
+        await save();
       }
       stage.status = "done";
       stage.waitingMessageId = null;
       stage.waitingSince = null;
       wf.currentStage = i + 1;
-      await saveWorkflowRow(ctx, roomId, wf);
+      await save();
     }
 
     wf.status = "done";
     wf.currentStage = Math.max(0, wf.stages.length - 1);
-    await saveWorkflowRow(ctx, roomId, wf);
+    await save();
     const host =
       members.find((m) => m.kind === "builtin") ?? members[0];
     await db.insert(schema.messages).values({
@@ -1335,12 +1502,15 @@ async function advanceWorkflowInternal(
       memberId: host?.id ?? null,
       authorName: host?.name ?? "工作室",
       authorColor: host?.color ?? "#94a0b8",
-      body: "協作流程完成：最終版在上面；未完成的棒次已標「未驗證」，正常完成的不標記。可以匯出存檔了。",
+      body: wf.stages.some(st => st.skipped) ? "協作流程部分完成：有階段未驗證，請查看標記與已交付成果。" : "協作流程完成。",
       mode: "split",
       relayStatus: null,
     });
     notifyClients(ctx);
     return { workflow: wf, error: null };
+  } catch (error) {
+    const [latest] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)).limit(1);
+    return { workflow: latest ? parseWorkflow(latest.workflow) : null, error: error instanceof Error ? error.message : "流程中斷" };
   } finally {
     const [current] = await db
       .select()
@@ -1348,7 +1518,7 @@ async function advanceWorkflowInternal(
       .where(eq(schema.meta.key, lockKey))
       .limit(1);
     if (current && current.value.endsWith(token.split(":")[1] ?? "")) {
-      await db.delete(schema.meta).where(eq(schema.meta.key, lockKey));
+      await db.delete(schema.meta).where(and(eq(schema.meta.key, lockKey), eq(schema.meta.value, lockValue)));
     }
   }
 }
@@ -1371,22 +1541,6 @@ async function loadDebate(ctx: Ctx, roomId: number): Promise<Debate | null> {
   }
 }
 
-async function saveDebate(ctx: Ctx, roomId: number, debate: Debate): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const key = debateKey(roomId);
-  const [existing] = await db
-    .select()
-    .from(schema.meta)
-    .where(eq(schema.meta.key, key))
-    .limit(1);
-  if (existing) {
-    await db.update(schema.meta).set({ value: JSON.stringify(debate) }).where(eq(schema.meta.key, key));
-  } else {
-    await db.insert(schema.meta).values({ key, value: JSON.stringify(debate) });
-  }
-  notifyClients(ctx);
-}
-
 async function clearDebateState(ctx: Ctx, roomId: number): Promise<void> {
   await ctx
     .db<typeof schema>()
@@ -1395,18 +1549,22 @@ async function clearDebateState(ctx: Ctx, roomId: number): Promise<void> {
   notifyClients(ctx);
 }
 
-// 辯論正等這一棒而中轉失敗：停下等爸爸決定（重新中轉/跳過/停止），不假裝還在等，
+// 辯論正等這一棒而中轉失敗：停下等使用者決定（重新中轉/跳過/停止），不假裝還在等，
 // 也不默默把剩下的回合吞掉。
 async function markDebateRelayFailed(ctx: Ctx, message: MessageRow): Promise<void> {
-  const debate = await loadDebate(ctx, message.roomId);
-  if (debate && debate.status === "waiting" && debate.waitingMessageId === message.id) {
+  const key = debateKey(message.roomId);
+  const raw = await getMeta(ctx, key);
+  if (!raw) return;
+  let debate: Debate;
+  try { debate = debateDto.parse(JSON.parse(raw)); } catch { return; }
+  if (debate.status === "waiting" && debate.waitingMessageId === message.id) {
     debate.status = "stopped";
-    await saveDebate(ctx, message.roomId, debate);
+    await replaceMetaState(ctx, key, raw, debate);
   }
 }
 
 // 辯論由伺服器逐棒推進（比照協作流程）：外部回覆貼回/取消時自動接下一棒，
-// 跑滿爸爸指定的回合數才停，最後小米裁判總結。
+// 跑滿使用者指定的回合數才停，最後小米裁判總結。
 async function advanceDebateInternal(
   ctx: Ctx,
   roomId: number,
@@ -1418,33 +1576,19 @@ async function advanceDebateInternal(
     .where(eq(schema.rooms.id, roomId))
     .limit(1);
   if (!room) return { debate: null, error: "找不到這個房間" };
-  const debate = await loadDebate(ctx, roomId);
-  if (!debate) return { debate: null, error: "找不到進行中的辯論" };
-  if (debate.status === "done") return { debate, error: null };
-
-  const lockKey = `debate_lock_${roomId}`;
-  const [lock] = await db
-    .select()
-    .from(schema.meta)
-    .where(eq(schema.meta.key, lockKey))
-    .limit(1);
-  const lockAt = lock ? Number(lock.value.split(":")[0]) : 0;
-  if (lock && Date.now() - lockAt < 180_000) {
-    return { debate, error: "辯論進行中" };
+  const lease = await claimRunLease(ctx, `debate_lock_${roomId}`);
+  if (!lease) return { debate: await loadDebate(ctx, roomId), error: "辯論進行中" };
+  const raw = await getMeta(ctx, debateKey(roomId));
+  const debate: Debate | null = (() => {
+    try { return raw ? debateDto.parse(JSON.parse(raw)) : null; } catch { return null; }
+  })();
+  if (!debate || !raw || debate.status === "done") {
+    await lease.release();
+    return { debate, error: debate ? null : "找不到進行中的辯論" };
   }
-  const token = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  if (lock) {
-    await db.update(schema.meta).set({ value: token }).where(eq(schema.meta.key, lockKey));
-  } else {
-    await db.insert(schema.meta).values({ key: lockKey, value: token });
-  }
-  const refreshLock = async () => {
-    await db
-      .update(schema.meta)
-      .set({ value: `${Date.now()}:${token.split(":")[1]}` })
-      .where(eq(schema.meta.key, lockKey));
-  };
-
+  const guard = metaVersionGuard(ctx, debateKey(roomId), raw);
+  const refreshLock = () => lease.renew();
+  const save = () => guard.save(debate);
   try {
     // 先結算等待中的那一棒：回覆已到或中轉卡被取消/刪除，都往下走。
     if (debate.waitingMessageId) {
@@ -1456,14 +1600,14 @@ async function advanceDebateInternal(
       if (relay && relay.authorKind === "relay") {
         if (relay.relayStatus === "failed") {
           debate.status = "stopped";
-          await saveDebate(ctx, roomId, debate);
+          await save();
           return {
             debate,
             error: `${relay.authorName} 這一棒中轉失敗：${relay.relayDetail || "原因未明"}。辯論停在第 ${debate.round} 回合，可重新中轉、跳過這棒，或停止辯論。`,
           };
         }
         debate.status = "waiting";
-        await saveDebate(ctx, roomId, debate);
+        await save();
         return { debate, error: null };
       }
       // 回覆已入列（或卡被取消/刪除）：這一棒結算，往下一位/下一回合。
@@ -1471,7 +1615,7 @@ async function advanceDebateInternal(
       debate.waitingSince = null;
       if (debate.phase === "verdict") {
         debate.status = "done";
-        await saveDebate(ctx, roomId, debate);
+        await save();
         return { debate, error: null };
       }
       debate.progress += 1;
@@ -1480,7 +1624,7 @@ async function advanceDebateInternal(
     const members = await loadMembers(ctx);
     const host = members.find((m) => m.kind === "builtin") ?? members[0];
     debate.status = "running";
-    await saveDebate(ctx, roomId, debate);
+    await save();
 
     while (debate.phase === "debate") {
       if (debate.progress >= debate.memberIds.length) {
@@ -1503,7 +1647,7 @@ async function advanceDebateInternal(
           mode: "debate",
           relayStatus: null,
         });
-        await saveDebate(ctx, roomId, debate);
+        await save();
         notifyClients(ctx);
       }
       const memberId = debate.memberIds[debate.progress];
@@ -1524,11 +1668,11 @@ async function advanceDebateInternal(
         `多回合交叉辯論第 ${debate.round} 回合（共 ${debate.rounds} 回合），議題：「${debate.topic}」。你是${side}（同方：${sideNames}；對方：${oppNames}）。正面回應對方上一點並推進${side}立場，不要重複自己前面回合講過的話${debate.round === debate.rounds ? "；這是最後一回合，做結辯，講最有力的一點" : ""}。開頭標明「第${debate.round}回合・${side}」。`,
         undefined,
         undefined,
-        { dispatchNow: true },
+        { dispatchNow: true, isCurrent: () => guard.current() },
       );
       if (!result.ok || !result.message) {
         debate.status = "stopped";
-        await saveDebate(ctx, roomId, debate);
+        await save();
         return {
           debate,
           error: result.error ?? "辯論中斷，處理後按「繼續辯論」。",
@@ -1544,19 +1688,19 @@ async function advanceDebateInternal(
           debate.status = "waiting";
           debate.waitingMessageId = result.message.id;
           debate.waitingSince = new Date().toISOString();
-          await saveDebate(ctx, roomId, debate);
+          await save();
           return { debate, error: null };
         }
       }
       debate.progress += 1;
-      await saveDebate(ctx, roomId, debate);
+      await save();
     }
 
     // 裁判總結：小米收尾判定，不再開新回合。
     if (debate.phase === "verdict") {
       if (!host) {
         debate.status = "done";
-        await saveDebate(ctx, roomId, debate);
+        await save();
         return { debate, error: null };
       }
       await refreshLock();
@@ -1565,22 +1709,22 @@ async function advanceDebateInternal(
         room,
         host,
         "debate",
-        `辯論 ${debate.rounds} 回合已跑滿，議題：「${debate.topic}」。你是裁判兼主持：總結正方（${debate.memberNames.filter((_, i) => debate.sides[i] === "正方").join("、")}）與反方（${debate.memberNames.filter((_, i) => debate.sides[i] === "反方").join("、")}）各回合最有力的論點，判定哪邊較有道理、哪些建議可直接採用，給爸爸明確結論。開頭標明「裁判總結」。不要再邀請其他成員發言。`,
+        `辯論 ${debate.rounds} 回合已跑滿，議題：「${debate.topic}」。你是裁判兼主持：總結正方（${debate.memberNames.filter((_, i) => debate.sides[i] === "正方").join("、")}）與反方（${debate.memberNames.filter((_, i) => debate.sides[i] === "反方").join("、")}）各回合最有力的論點，判定哪邊較有道理、哪些建議可直接採用，給使用者明確結論。開頭標明「裁判總結」。不要再邀請其他成員發言。`,
         undefined,
         undefined,
-        { dispatchNow: true },
+        { dispatchNow: true, isCurrent: () => guard.current() },
       );
       if (result.ok && result.message?.authorKind === "relay") {
         debate.status = "waiting";
         debate.waitingMessageId = result.message.id;
         debate.waitingSince = new Date().toISOString();
-        await saveDebate(ctx, roomId, debate);
+        await save();
         return { debate, error: null };
       }
       debate.status = "done";
       debate.waitingMessageId = null;
       debate.waitingSince = null;
-      await saveDebate(ctx, roomId, debate);
+      await save();
       await db.insert(schema.messages).values({
         roomId,
         authorKind: "system",
@@ -1594,15 +1738,10 @@ async function advanceDebateInternal(
       notifyClients(ctx);
     }
     return { debate, error: null };
+  } catch (error) {
+    return { debate: await loadDebate(ctx, roomId), error: error instanceof Error ? error.message : "執行中斷" };
   } finally {
-    const [current] = await db
-      .select()
-      .from(schema.meta)
-      .where(eq(schema.meta.key, lockKey))
-      .limit(1);
-    if (current && current.value.endsWith(token.split(":")[1] ?? "")) {
-      await db.delete(schema.meta).where(eq(schema.meta.key, lockKey));
-    }
+    await lease.release();
   }
 }
 
@@ -1624,22 +1763,6 @@ async function loadGroupChat(ctx: Ctx, roomId: number): Promise<GroupChat | null
   }
 }
 
-async function saveGroupChat(ctx: Ctx, roomId: number, chat: GroupChat): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const key = groupChatKey(roomId);
-  const [existing] = await db
-    .select()
-    .from(schema.meta)
-    .where(eq(schema.meta.key, key))
-    .limit(1);
-  if (existing) {
-    await db.update(schema.meta).set({ value: JSON.stringify(chat) }).where(eq(schema.meta.key, key));
-  } else {
-    await db.insert(schema.meta).values({ key, value: JSON.stringify(chat) });
-  }
-  notifyClients(ctx);
-}
-
 async function clearGroupChatState(ctx: Ctx, roomId: number): Promise<void> {
   await ctx
     .db<typeof schema>()
@@ -1648,13 +1771,17 @@ async function clearGroupChatState(ctx: Ctx, roomId: number): Promise<void> {
   notifyClients(ctx);
 }
 
-// 群聊正等這一棒而中轉失敗：停下等爸爸決定（重新送出/跳過/停止），
+// 群聊正等這一棒而中轉失敗：停下等使用者決定（重新送出/跳過/停止），
 // 不假裝還在聊，也不默默把剩下的回合吞掉。
 async function markGroupChatRelayFailed(ctx: Ctx, message: MessageRow): Promise<void> {
-  const chat = await loadGroupChat(ctx, message.roomId);
-  if (chat && chat.status === "waiting" && chat.waitingMessageId === message.id) {
+  const key = groupChatKey(message.roomId);
+  const raw = await getMeta(ctx, key);
+  if (!raw) return;
+  let chat: GroupChat;
+  try { chat = groupChatDto.parse(JSON.parse(raw)); } catch { return; }
+  if (chat.status === "waiting" && chat.waitingMessageId === message.id) {
     chat.status = "stopped";
-    await saveGroupChat(ctx, message.roomId, chat);
+    await replaceMetaState(ctx, key, raw, chat);
   }
 }
 
@@ -1672,33 +1799,19 @@ async function advanceGroupChatInternal(
     .where(eq(schema.rooms.id, roomId))
     .limit(1);
   if (!room) return { groupChat: null, error: "找不到這個房間" };
-  const chat = await loadGroupChat(ctx, roomId);
-  if (!chat) return { groupChat: null, error: "找不到進行中的群聊" };
-  if (chat.status === "done") return { groupChat: chat, error: null };
-
-  const lockKey = `groupchat_lock_${roomId}`;
-  const [lock] = await db
-    .select()
-    .from(schema.meta)
-    .where(eq(schema.meta.key, lockKey))
-    .limit(1);
-  const lockAt = lock ? Number(lock.value.split(":")[0]) : 0;
-  if (lock && Date.now() - lockAt < 180_000) {
-    return { groupChat: chat, error: "群聊進行中" };
+  const lease = await claimRunLease(ctx, `groupchat_lock_${roomId}`);
+  if (!lease) return { groupChat: await loadGroupChat(ctx, roomId), error: "群聊進行中" };
+  const raw = await getMeta(ctx, groupChatKey(roomId));
+  const chat: GroupChat | null = (() => {
+    try { return raw ? groupChatDto.parse(JSON.parse(raw)) : null; } catch { return null; }
+  })();
+  if (!chat || !raw || chat.status === "done") {
+    await lease.release();
+    return { groupChat: chat, error: chat ? null : "找不到進行中的群聊" };
   }
-  const token = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  if (lock) {
-    await db.update(schema.meta).set({ value: token }).where(eq(schema.meta.key, lockKey));
-  } else {
-    await db.insert(schema.meta).values({ key: lockKey, value: token });
-  }
-  const refreshLock = async () => {
-    await db
-      .update(schema.meta)
-      .set({ value: `${Date.now()}:${token.split(":")[1]}` })
-      .where(eq(schema.meta.key, lockKey));
-  };
-
+  const guard = metaVersionGuard(ctx, groupChatKey(roomId), raw);
+  const refreshLock = () => lease.renew();
+  const save = () => guard.save(chat);
   try {
     // 先結算等待中的那一棒：回覆已到或中轉卡已被取消/刪除，都往下走。
     if (chat.waitingMessageId) {
@@ -1710,14 +1823,14 @@ async function advanceGroupChatInternal(
       if (relay && relay.authorKind === "relay") {
         if (relay.relayStatus === "failed") {
           chat.status = "stopped";
-          await saveGroupChat(ctx, roomId, chat);
+          await save();
           return {
             groupChat: chat,
             error: `${relay.authorName} 這一棒中轉失敗：${relay.relayDetail || "原因未明"}。群聊停在第 ${chat.round} 回合，可重新送出、跳過這棒，或停止群聊。`,
           };
         }
         chat.status = "waiting";
-        await saveGroupChat(ctx, roomId, chat);
+        await save();
         return { groupChat: chat, error: null };
       }
       chat.waitingMessageId = null;
@@ -1728,7 +1841,7 @@ async function advanceGroupChatInternal(
     const members = await loadMembers(ctx);
     const host = members.find((m) => m.kind === "builtin") ?? members[0];
     chat.status = "running";
-    await saveGroupChat(ctx, roomId, chat);
+    await save();
 
     while (true) {
       if (chat.progress >= chat.memberIds.length) {
@@ -1748,7 +1861,7 @@ async function advanceGroupChatInternal(
           mode: "discuss",
           relayStatus: null,
         });
-        await saveGroupChat(ctx, roomId, chat);
+        await save();
         notifyClients(ctx);
       }
       const memberId = chat.memberIds[chat.progress];
@@ -1761,15 +1874,15 @@ async function advanceGroupChatInternal(
       const isLast =
         chat.round === chat.rounds && chat.progress === chat.memberIds.length - 1;
       const stage = isFirst
-        ? `群聊接話（第 1 回合，共 ${chat.rounds} 回合，參與者：${chat.memberNames.join("、")}）。爸爸說：「${chat.topic}」，要大家一起聊天，你先開話題：丟一個輕鬆具體的話題或問題邀其他成員接話，2-4 句。不要說其他人還沒回覆，系統會依序派送每位接話；不要替別人編發言，不要談工作。`
-        : `群聊接話（第 ${chat.round} 回合，共 ${chat.rounds} 回合，參與者：${chat.memberNames.join("、")}）。接上一位成員剛說的內容回應：點名接他的話，同意、不同意或補你自己的想法都可以，再丟一個小問題或話題給下一位，讓聊天接得下去。2-5 句，像聊天不要公文；放下工作角色，不要審查、不要只回「無重大問題」、不要用結論/理由格式、不要說不屬於你的範圍。${isLast ? "這是最後一回合，自然收個尾，邀爸爸也插話。" : ""}`;
+        ? `群聊接話（第 1 回合，共 ${chat.rounds} 回合，參與者：${chat.memberNames.join("、")}）。使用者說：「${chat.topic}」，要大家一起聊天，你先開話題：丟一個輕鬆具體的話題或問題邀其他成員接話，2-4 句。不要說其他人還沒回覆，系統會依序派送每位接話；不要替別人編發言，不要談工作。`
+        : `群聊接話（第 ${chat.round} 回合，共 ${chat.rounds} 回合，參與者：${chat.memberNames.join("、")}）。接上一位成員剛說的內容回應：點名接他的話，同意、不同意或補你自己的想法都可以，再丟一個小問題或話題給下一位，讓聊天接得下去。2-5 句，像聊天不要公文；放下工作角色，不要審查、不要只回「無重大問題」、不要用結論/理由格式、不要說不屬於你的範圍。${isLast ? "這是最後一回合，自然收個尾，邀使用者也插話。" : ""}`;
       await refreshLock();
       const result = await performTurn(ctx, room, member, "discuss", stage, undefined, undefined, {
-        dispatchNow: true,
+        dispatchNow: true, isCurrent: () => guard.current(),
       });
       if (!result.ok || !result.message) {
         chat.status = "stopped";
-        await saveGroupChat(ctx, roomId, chat);
+        await save();
         return {
           groupChat: chat,
           error: result.error ?? "群聊中斷，處理後按「繼續群聊」。",
@@ -1785,18 +1898,18 @@ async function advanceGroupChatInternal(
           chat.status = "waiting";
           chat.waitingMessageId = result.message.id;
           chat.waitingSince = new Date().toISOString();
-          await saveGroupChat(ctx, roomId, chat);
+          await save();
           return { groupChat: chat, error: null };
         }
       }
       chat.progress += 1;
-      await saveGroupChat(ctx, roomId, chat);
+      await save();
     }
 
     chat.status = "done";
     chat.waitingMessageId = null;
     chat.waitingSince = null;
-    await saveGroupChat(ctx, roomId, chat);
+    await save();
     await db.insert(schema.messages).values({
       roomId,
       authorKind: "system",
@@ -1805,22 +1918,17 @@ async function advanceGroupChatInternal(
       authorColor: host?.color ?? "#94a0b8",
       body:
         chat.skippedNames.length > 0
-          ? `群聊結束：共 ${chat.rounds} 回合。未參與（中轉失敗或被跳過，未驗證）：${[...new Set(chat.skippedNames)].join("、")}。爸爸想再聊就說「群聊」，或直接插話。`
-          : `群聊結束：共 ${chat.rounds} 回合，${chat.memberNames.join("、")} 都參與了。爸爸想再聊就說「群聊」，或直接插話。`,
+          ? `群聊結束：共 ${chat.rounds} 回合。未參與（中轉失敗或被跳過，未驗證）：${[...new Set(chat.skippedNames)].join("、")}。使用者想再聊就說「群聊」，或直接插話。`
+          : `群聊結束：共 ${chat.rounds} 回合，${chat.memberNames.join("、")} 都參與了。使用者想再聊就說「群聊」，或直接插話。`,
       mode: "discuss",
       relayStatus: null,
     });
     notifyClients(ctx);
     return { groupChat: chat, error: null };
+  } catch (error) {
+    return { groupChat: await loadGroupChat(ctx, roomId), error: error instanceof Error ? error.message : "執行中斷" };
   } finally {
-    const [current] = await db
-      .select()
-      .from(schema.meta)
-      .where(eq(schema.meta.key, lockKey))
-      .limit(1);
-    if (current && current.value.endsWith(token.split(":")[1] ?? "")) {
-      await db.delete(schema.meta).where(eq(schema.meta.key, lockKey));
-    }
+    await lease.release();
   }
 }
 
@@ -1833,7 +1941,7 @@ async function memberHealthMap(
 ): Promise<Map<number, MemberHealth>> {
   const db = ctx.db<typeof schema>();
   const map = new Map<number, MemberHealth>();
-  const metaRows = await db.select().from(schema.meta);
+  const metaRows = await db.select().from(schema.meta).where(like(schema.meta.key, "member_health:%"));
   for (const row of metaRows) {
     if (!row.key.startsWith("member_health:")) continue;
     const id = Number(row.key.slice("member_health:".length));
@@ -1866,7 +1974,7 @@ async function memberHealthMap(
   const relays = await db
     .select()
     .from(schema.messages)
-    .where(eq(schema.messages.authorKind, "relay"));
+    .where(and(eq(schema.messages.authorKind, "relay"), inArray(schema.messages.relayStatus, ["queued", "dispatched", "sent"])));
   for (const r of relays) {
     if (!r.memberId) continue;
     if (r.relayStatus === "failed") continue;
@@ -1879,7 +1987,175 @@ async function memberHealthMap(
   return map;
 }
 
+
+const sequenceStepDto = z.object({ memberId: z.number().int().positive(), stage: z.string().max(300) });
+const sequenceDto = z.object({
+  id: z.string(), epoch: z.string().nullable(), mode: z.enum(["discuss", "debate", "split", "race"]),
+  steps: z.array(sequenceStepDto), index: z.number().int().nonnegative(),
+  status: z.enum(["running", "waiting", "failed", "done", "stopped"]),
+  waitingId: z.number().nullable(), error: z.string(),
+});
+type Sequence = z.infer<typeof sequenceDto>;
+const sequenceKey = (roomId: number) => "sequence:" + roomId;
+async function loadSequence(ctx: Ctx, roomId: number): Promise<Sequence | null> {
+  const raw = await getMeta(ctx, sequenceKey(roomId));
+  if (!raw) return null;
+  try { return sequenceDto.parse(JSON.parse(raw)); } catch { return null; }
+}
+async function advanceSequence(ctx: Ctx, roomId: number, control?: "retry" | "skip" | "stop" | "continue"): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const key = sequenceKey(roomId);
+  const lease = await claimRunLease(ctx, "sequence_lock:" + roomId);
+  if (!lease) return "派工正在處理中";
+  try {
+    const raw = await getMeta(ctx, key);
+    const seq = raw ? sequenceDto.parse(JSON.parse(raw)) : null;
+    if (!seq || !raw || seq.status === "done" || seq.status === "stopped") return "沒有進行中的派工";
+    if (seq.epoch !== await getMeta(ctx, "room_epoch:" + roomId)) return "房間已清空";
+    const guard = metaVersionGuard(ctx, key, raw);
+    const save = () => guard.save(seq);
+    if (control === "stop") { seq.status = "stopped"; await save(); return null; }
+    if (seq.status === "failed") {
+      if (control !== "retry" && control !== "skip") return seq.error;
+      if (control === "skip") seq.index++;
+      seq.waitingId = null; seq.error = ""; seq.status = "running"; await save();
+    }
+    const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)).limit(1);
+    if (!room) return "找不到房間";
+    const members = await loadMembers(ctx);
+    while (seq.index < seq.steps.length) {
+      if (seq.epoch !== await getMeta(ctx, "room_epoch:" + roomId)) return "房間已清空";
+      if (!await guard.current()) return "派工已停止或被取代";
+      if (seq.waitingId !== null) {
+        const [msg] = await db.select().from(schema.messages).where(eq(schema.messages.id, seq.waitingId)).limit(1);
+        if (msg?.authorKind === "member") {
+          seq.waitingId = null; seq.index++; seq.status = "running"; await save(); continue;
+        }
+        if (!msg || msg.authorKind !== "relay" || msg.relayStatus === "failed") {
+          seq.status = "failed"; seq.error = msg?.relayDetail || "這一棒未完成，可重試或跳過";
+          await save(); return seq.error;
+        }
+        seq.status = "waiting"; await save(); return null;
+      }
+      const step = seq.steps[seq.index];
+      const member = members.find(m => m.id === step?.memberId && m.enabled);
+      if (!step || !member) {
+        seq.status = "failed"; seq.error = "成員已移除或停用"; await save(); return seq.error;
+      }
+      seq.status = "running"; await save(); await lease.renew();
+      const result = await performTurn(ctx, room, member, seq.mode, step.stage, undefined, undefined,
+        { dispatchNow: true, isCurrent: () => guard.current() });
+      if (!await guard.current()) return "派工已停止或被取代";
+      if (!result.ok || !result.message) {
+        seq.status = "failed"; seq.error = result.error || "這一棒執行失敗"; await save(); return seq.error;
+      }
+      if (result.message.authorKind === "relay") {
+        seq.waitingId = result.message.id; seq.status = "waiting"; await save(); continue;
+      }
+      seq.index++; await save();
+    }
+    seq.status = "done"; seq.error = ""; await save(); return null;
+  } catch (error) { return error instanceof Error ? error.message : "派工中斷"; }
+  finally { await lease.release(); }
+}
+async function stopSequence(ctx: Ctx, roomId: number): Promise<string | null> {
+  const key = sequenceKey(roomId);
+  const raw = await getMeta(ctx, key);
+  if (!raw) return "沒有進行中的派工";
+  const seq = sequenceDto.parse(JSON.parse(raw));
+  if (seq.status === "done" || seq.status === "stopped") return "派工已結束";
+  seq.status = "stopped";
+  try { await metaVersionGuard(ctx, key, raw).save(seq); }
+  catch { return "派工狀態已變更，請重試"; }
+  await cancelPendingRelay(ctx, seq.waitingId, "派工已停止");
+  return null;
+}
+async function resumeSequence(ctx: Ctx, roomId: number): Promise<void> {
+  const seq = await loadSequence(ctx, roomId);
+  if (!seq || (seq.status !== "waiting" && seq.status !== "running")) return;
+  if (seq.waitingId !== null) {
+    const [msg] = await ctx.db<typeof schema>().select().from(schema.messages).where(eq(schema.messages.id, seq.waitingId)).limit(1);
+    if (msg?.authorKind === "relay" && msg.relayStatus !== "failed") return;
+  }
+  await advanceSequence(ctx, roomId);
+}
+// 各模式共用啟動鎖，避免同一房間同時建立互相競爭的工作。
+async function otherActiveRun(ctx: Ctx, roomId: number, own: "workflow" | "sequence" | "debate" | "chat"): Promise<boolean> {
+  const [room] = await ctx.db<typeof schema>().select().from(schema.rooms).where(eq(schema.rooms.id, roomId)).limit(1);
+  const wf = room ? parseWorkflow(room.workflow) : null;
+  if (own !== "workflow" && wf && wf.status !== "done" && !wf.manualStop) return true;
+  const seq = await loadSequence(ctx, roomId);
+  if (own !== "sequence" && seq && !["done", "stopped"].includes(seq.status)) return true;
+  const debate = await loadDebate(ctx, roomId);
+  if (own !== "debate" && debate && debate.status !== "done") return true;
+  const chat = await loadGroupChat(ctx, roomId);
+  return own !== "chat" && !!chat && chat.status !== "done";
+}
 export const Actions = {
+  startSequence: defineAction({
+    request: z.object({ roomId: z.number().int().positive(), mode: z.enum(["discuss", "debate", "split", "race"]), steps: z.array(sequenceStepDto).min(1).max(12) }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)).limit(1);
+      if (!room) return { ok: false, error: "找不到房間" };
+      const startLease = await claimRunLease(ctx, "conversation_start:" + args.roomId);
+      if (!startLease) return { ok: false, error: "另一個啟動請求正在處理" };
+      try {
+      if (await otherActiveRun(ctx, args.roomId, "sequence")) return { ok: false, error: "房間已有工作進行中" };
+      const key = sequenceKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      const old = await loadSequence(ctx, args.roomId);
+      if (old && !["done", "stopped"].includes(old.status)) return { ok: false, error: "已有派工進行中，請先處理或停止" };
+      const seq: Sequence = { id: crypto.randomUUID(), epoch: await getMeta(ctx, "room_epoch:" + args.roomId), mode: args.mode, steps: args.steps, index: 0, status: "running", waitingId: null, error: "" };
+      const value = JSON.stringify(seq);
+      const written = raw === null
+        ? await db.insert(schema.meta).values({ key, value }).onConflictDoNothing().returning()
+        : await db.update(schema.meta).set({ value }).where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+      if (!written.length) return { ok: false, error: "派工狀態已變更，請重新整理" };
+      } finally { await startLease.release(); }
+      const error = await advanceSequence(ctx, args.roomId);
+      return { ok: !error, error };
+    },
+  }),
+  controlSequence: defineAction({
+    request: z.object({ roomId: z.number().int().positive(), control: z.enum(["retry", "skip", "stop", "continue"]) }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+    async handler(ctx, args) {
+      const error = args.control === "stop" ? await stopSequence(ctx, args.roomId) : await advanceSequence(ctx, args.roomId, args.control);
+      return { ok: !error, error };
+    },
+  }),
+
+  loadMessagesBefore: defineAction({
+    description: "分頁載入房間較早的聊天紀錄。",
+    request: z.object({ roomId: z.number().int().positive(), before: z.number().int().positive() }),
+    response: z.object({ messages: z.array(messageDto), next: z.number().nullable() }),
+    async handler(ctx, args) {
+      const rows = await ctx.db<typeof schema>().select().from(schema.messages)
+        .where(and(eq(schema.messages.roomId, args.roomId), lt(schema.messages.id, args.before)))
+        .orderBy(desc(schema.messages.id)).limit(301);
+      const page = rows.slice(0, 300);
+      return { messages: page.reverse().map(toMessage), next: rows.length > 300 ? page[0]!.id : null };
+    },
+  }),
+
+  exportRoomPage: defineAction({
+    description: "分頁匯出房間完整聊天與派送紀錄。",
+    request: z.object({ roomId: z.number().int().positive(), after: z.number().int().nonnegative(), through: z.number().int().positive().optional() }),
+    response: z.object({ messages: z.array(messageDto), through: z.number(), next: z.number().nullable(), events: z.array(relayEventDto) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [last] = await db.select().from(schema.messages).where(eq(schema.messages.roomId, args.roomId)).orderBy(desc(schema.messages.id)).limit(1);
+      const through = args.through ?? last?.id ?? 0;
+      const rows = await db.select().from(schema.messages).where(and(eq(schema.messages.roomId, args.roomId), gt(schema.messages.id, args.after), lte(schema.messages.id, through))).orderBy(asc(schema.messages.id)).limit(301);
+      const page = rows.slice(0, 300);
+      const events = args.after === 0 ? await db.select().from(schema.relayEvents).where(eq(schema.relayEvents.roomId, args.roomId)).orderBy(asc(schema.relayEvents.id)) : [];
+      return { messages: page.map(toMessage), through, next: rows.length > 300 ? page[page.length - 1]!.id : null,
+        events: events.map(e => ({ id: e.id, messageId: e.messageId, memberName: e.memberName, event: e.event, detail: e.detail, createdAt: e.createdAt.toISOString() })) };
+    },
+  }),
+
   getState: defineAction({
     description:
       "載入工作室狀態：成員名單（含接入狀態）、房間列表與指定房間的訊息。",
@@ -1896,12 +2172,11 @@ export const Actions = {
       debate: debateDto.nullable(),
       // 進行中的群聊（第幾回合/等誰接話），沒有則 null
       groupChat: groupChatDto.nullable(),
+      sequence: sequenceDto.nullable(),
     }),
     async handler(ctx, args) {
       await ensureSeeded(ctx);
-      await sweepRelayTimeouts(ctx);
-      // 待整合的批次若已到齊（例如頁面關著時回覆回來），開啟時補整合
-      await checkIntegrations(ctx);
+      await refreshHousekeeping(ctx);
       const db = ctx.db<typeof schema>();
       let rooms = await loadRooms(ctx);
       if (rooms.length === 0) {
@@ -1910,6 +2185,7 @@ export const Actions = {
       }
       const active =
         rooms.find((r) => r.id === args.roomId) ?? rooms[0] ?? null;
+      if (active) await resumeSequence(ctx, active.id);
       const messages = active ? await loadMessages(ctx, active.id) : [];
       const events = active
         ? await db
@@ -1934,7 +2210,8 @@ export const Actions = {
           detail: e.detail,
           createdAt: e.createdAt.toISOString(),
         })),
-        freshChatPendingMemberIds: await freshChatPendingIds(ctx),
+        freshChatPendingMemberIds: await freshChatPendingIds(ctx, active?.id ?? 0),
+        sequence: active ? await loadSequence(ctx, active.id) : null,
         debate: active ? await loadDebate(ctx, active.id) : null,
         groupChat: active ? await loadGroupChat(ctx, active.id) : null,
       };
@@ -2006,6 +2283,8 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await setMeta(ctx, `room_epoch:${args.roomId}`, crypto.randomUUID());
+      await db.delete(schema.meta).where(eq(schema.meta.key, sequenceKey(args.roomId)));
       await db
         .delete(schema.messages)
         .where(eq(schema.messages.roomId, args.roomId));
@@ -2017,7 +2296,7 @@ export const Actions = {
         .set({ workflow: null, updatedAt: new Date() })
         .where(eq(schema.rooms.id, args.roomId));
       // 清空後所有 AI 開新聊天：標記全部外部成員，下次首送逐位開全新對話
-      await markAllExternalFreshChat(ctx);
+      await markAllExternalFreshChat(ctx, args.roomId);
       await clearDebateState(ctx, args.roomId);
       await clearGroupChatState(ctx, args.roomId);
       await clearIntegrations(ctx, args.roomId);
@@ -2038,6 +2317,12 @@ export const Actions = {
       persona: z.string().trim().max(600),
       kind: z.enum(["builtin", "external"]).optional(),
       channel: z.enum(["builtin", "api", "web"]).optional(),
+      apiConfig: z.object({
+        provider: z.enum(["openai", "anthropic", "gemini", "groq"]),
+        model: z.string().trim().max(120).regex(/^[a-zA-Z0-9._-]*$/).optional(),
+        key: z.string().trim().min(1).max(4096).optional(),
+        clearKey: z.boolean().optional(),
+      }).optional(),
       accessNote: z.string().trim().max(120),
       strengths: z.string().trim().max(160).default(""),
       costNote: z.string().trim().max(120).default(""),
@@ -2084,6 +2369,18 @@ export const Actions = {
           .returning();
       }
       if (!row) throw new Error("儲存成員失敗");
+      if (channel === "api" && args.apiConfig) {
+        configureMemberCredential(row.id, args.apiConfig);
+        const credentialInfo = memberCredentialInfo(row.id, row.name);
+        await setMeta(ctx, `api_config:${row.id}`, JSON.stringify({
+          provider: args.apiConfig.provider,
+          model: args.apiConfig.model || "",
+          keyDisabled: credentialInfo.apiKeyDisabled,
+        }));
+      } else if (channel !== "api") {
+        clearMemberCredential(row.id);
+        await db.delete(schema.meta).where(eq(schema.meta.key, `api_config:${row.id}`));
+      }
       notifyClients(ctx);
       return { member: toMember(row) };
     },
@@ -2096,9 +2393,14 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await db.delete(schema.members).where(eq(schema.members.id, args.id));
+      clearMemberCredential(args.id);
+      await db.delete(schema.meta).where(eq(schema.meta.key, `api_config:${args.id}`));
       await db
         .delete(schema.meta)
-        .where(eq(schema.meta.key, freshChatKey(args.id)));
+        .where(eq(schema.meta.key, "fresh_chat_pending:" + args.id));
+      for (const row of await db.select().from(schema.meta)) {
+        if (row.key.startsWith("fresh_chat_pending:") && row.key.endsWith(":" + args.id)) await db.delete(schema.meta).where(eq(schema.meta.key, row.key));
+      }
       await db
         .delete(schema.meta)
         .where(eq(schema.meta.key, `member_health:${args.id}`));
@@ -2108,7 +2410,7 @@ export const Actions = {
   }),
 
   postUserMessage: defineAction({
-    description: "以爸爸身分在房間發一則訊息；可帶 replyToId 指定回覆單則訊息（引用快照一併保存）。",
+    description: "以使用者身分在房間發一則訊息；可帶 replyToId 指定回覆單則訊息（引用快照一併保存）。",
     request: z.object({
       roomId: z.number().int().positive(),
       body: z.string().trim().min(1).max(4000),
@@ -2117,6 +2419,7 @@ export const Actions = {
     response: z.object({ message: messageDto }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const epoch = await getMeta(ctx, `room_epoch:${args.roomId}`);
       let replyTo: MessageRow | undefined;
       if (args.replyToId) {
         [replyTo] = await db
@@ -2128,25 +2431,25 @@ export const Actions = {
           throw new Error("找不到要回覆的那則訊息");
         }
       }
-      const [msg] = await db
-        .insert(schema.messages)
-        .values({
-          roomId: args.roomId,
-          authorKind: "user",
-          memberId: null,
-          authorName: "爸爸",
-          authorColor: "#e8ecf4",
-          body: args.body,
-          mode: null,
-          relayStatus: null,
-          replyToId: replyTo?.id ?? null,
-          replyToAuthor: replyTo?.authorName ?? "",
-          replyToExcerpt: replyTo
-            ? replyTo.body.replace(/\s+/g, " ").slice(0, 200)
-            : "",
-        })
-        .returning();
-      if (!msg) throw new Error("送出失敗");
+      const [msg] = await insertCurrentTurn(ctx, epoch, {
+        roomId: args.roomId,
+        authorKind: "user",
+        memberId: null,
+        authorName: "使用者",
+        authorColor: "#e8ecf4",
+        body: args.body,
+        mode: null,
+        relayStatus: null,
+        replyToId: replyTo?.id ?? null,
+        replyToAuthor: replyTo?.authorName ?? "",
+        replyToExcerpt: replyTo
+          ? replyTo.body.replace(/\s+/g, " ").slice(0, 200)
+          : "",
+      });
+      if (!msg) {
+        if (epoch !== await getMeta(ctx, `room_epoch:${args.roomId}`)) throw new Error("房間已清空，訊息未送出");
+        throw new Error("找不到這個房間，訊息未送出");
+      }
       await touchRoom(ctx, args.roomId);
       notifyClients(ctx);
       return { message: toMessage(msg) };
@@ -2195,7 +2498,7 @@ export const Actions = {
       if (/(群聊|接話|聊聊天|隨便聊|你們.*聊|大家.*聊|一起聊)/.test(text)) {
         return { parallel: false, reason: "群聊要接前面剛說的內容，依序接話。" };
       }
-      // 點名/報到這種短句：各自報到不用等別人，直接同時送（爸爸的原例）。
+      // 點名/報到這種短句：各自報到不用等別人，直接同時送（使用者的原例）。
       if (/(點名|報到)/.test(text) && text.length <= 16) {
         return { parallel: true, reason: "只是點名報到，各自回覆不用等別人，同時送出。" };
       }
@@ -2209,10 +2512,10 @@ export const Actions = {
         const rows = room ? await loadMessages(ctx, room.id) : [];
         const recent = transcript(rows, 8, 500);
         const out = await ctx.inference.complete(
-          `爸爸這句：「${text || "（未提供，依紀錄判斷）"}」\n本輪發言者（依序）：${responders.map((m) => `${m.name}（${m.role}）`).join("、")}\n最近紀錄：\n${recent || "（尚無紀錄）"}\n\n判斷這輪要不要排隊依序送：\n- parallel=true（不用排隊、同時送）：每位光看爸爸這句與既有紀錄就能回答，不需看其他人本輪的回覆。例如點名報到、各自回答同一問題、各自表態或給獨立意見、同時檢查不同面向。\n- parallel=false（依序排隊）：後一位必須先看到前一位本輪的回覆才能回，例如要回應/反駁/審查別人的說法、接續別人的產出、整合大家意見、爸爸明說依序或等別人回完。\n拿不準時偏向 parallel=true：爸爸不想等排隊，除非後一位真的需要前一位的內容。reason 用一句話講清楚為什麼，台灣繁體中文。`,
+          `使用者這句：「${text || "（未提供，依紀錄判斷）"}」\n本輪發言者（依序）：${responders.map((m) => `${m.name}（${m.role}）`).join("、")}\n最近紀錄：\n${recent || "（尚無紀錄）"}\n\n判斷這輪要不要排隊依序送：\n- parallel=true（不用排隊、同時送）：每位光看使用者這句與既有紀錄就能回答，不需看其他人本輪的回覆。例如點名報到、各自回答同一問題、各自表態或給獨立意見、同時檢查不同面向。\n- parallel=false（依序排隊）：後一位必須先看到前一位本輪的回覆才能回，例如要回應/反駁/審查別人的說法、接續別人的產出、整合大家意見、使用者明說依序或等別人回完。\n拿不準時偏向 parallel=true：使用者不想等排隊，除非後一位真的需要前一位的內容。reason 用一句話講清楚為什麼，台灣繁體中文。`,
           {
             system:
-              "你是小米，AI 聊天工作室主持人，負責分析多人發言是否需要排隊。只判斷送出順序，不回答爸爸的問題本身。",
+              "你是小米，AI 聊天工作室主持人，負責分析多人發言是否需要排隊。只判斷送出順序，不回答使用者的問題本身。",
             schema: z.object({ parallel: z.boolean(), reason: z.string() }),
             timeout_secs: 60,
           },
@@ -2222,13 +2525,13 @@ export const Actions = {
           reason:
             out.reason.trim().slice(0, 120) ||
             (out.parallel
-              ? "各自可直接回答爸爸這句，不用等別人，同時送出。"
+              ? "各自可直接回答使用者這句，不用等別人，同時送出。"
               : "後一位要看前一位回覆，依序排隊。"),
         };
       } catch {
         return {
           parallel: true,
-          reason: "各自可直接回答爸爸這句，不用等別人，同時送出。",
+          reason: "各自可直接回答使用者這句，不用等別人，同時送出。",
         };
       }
     },
@@ -2236,7 +2539,7 @@ export const Actions = {
 
   runTurn: defineAction({
     description:
-      "讓一位成員發言一棒：內建成員直接推理回覆；外部成員依其 channel 回覆（api=API 直連、web=小米開網頁版中轉），回覆自動入列。爸爸的話預設只由小米回，其他成員只在被明確點名時呼叫本 action。多人輪次先呼叫 planDispatch 由小米分析是否排隊。小米邀請或與外部同輪時帶 integrateBatchId/integrateExpected/hostMemberId，外部全部回來或失敗後伺服器自動由主持整合收尾，不靠頁面開著。",
+      "讓一位成員發言一棒：內建成員直接推理回覆；外部成員依其 channel 回覆（api=API 直連、web=小米開網頁版中轉），回覆自動入列。使用者的話預設只由小米回，其他成員只在被明確點名時呼叫本 action。多人輪次先呼叫 planDispatch 由小米分析是否排隊。小米邀請或與外部同輪時帶 integrateBatchId/integrateExpected/hostMemberId，外部全部回來或失敗後伺服器自動由主持整合收尾，不靠頁面開著。",
     request: z.object({
       roomId: z.number().int().positive(),
       memberId: z.number().int().positive(),
@@ -2319,7 +2622,8 @@ export const Actions = {
     description: "把外部 AI 的回覆貼回中轉卡，正式成為該成員的發言。",
     request: z.object({
       messageId: z.number().int().positive(),
-      body: z.string().trim().min(1).max(8000),
+      attempt: z.number().int().nonnegative(),
+      body: z.string().trim().min(1).max(64000),
     }),
     response: z.object({ message: messageDto }),
     async handler(ctx, args) {
@@ -2329,8 +2633,8 @@ export const Actions = {
         .from(schema.messages)
         .where(eq(schema.messages.id, args.messageId))
         .limit(1);
-      if (!existing || existing.authorKind !== "relay") {
-        throw new Error("找不到這張中轉卡");
+      if (!existing || existing.authorKind !== "relay" || existing.relayAttempts !== args.attempt || !["dispatched", "sent", "agent", "api"].includes(existing.relayStatus ?? "")) {
+        throw new Error("派送已失效，請使用目前的中轉卡");
       }
       const [msg] = await db
         .update(schema.messages)
@@ -2340,15 +2644,15 @@ export const Actions = {
           relayStatus: isApiRelay(existing) ? "api" : "external",
           relayDetail: "",
         })
-        .where(eq(schema.messages.id, args.messageId))
+        .where(and(eq(schema.messages.id, args.messageId), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, args.attempt), inArray(schema.messages.relayStatus, ["dispatched", "sent", "agent", "api"])))
         .returning();
-      if (!msg) throw new Error("貼回失敗");
+      if (!msg) throw new Error("派送已失效，貼回失敗");
       // 新聊天的首次回覆已入列：解除這位的待開新聊天標記，之後接續新對話。
       // 失敗/取消不解除，重送仍要求開新聊天。
       const wasFreshChat = existing.memberId
-        ? await isFreshChatPending(ctx, existing.memberId)
+        ? await isFreshChatPending(ctx, existing.roomId, existing.memberId)
         : false;
-      await clearFreshChatPending(ctx, existing.memberId);
+      await clearFreshChatPending(ctx, existing.roomId, existing.memberId);
       await logRelayEvent(
         ctx,
         msg,
@@ -2403,6 +2707,7 @@ export const Actions = {
       await dispatchNextQueued(ctx);
       // 這批外部回覆到齊就由小米整合收尾（伺服器執行，不靠頁面開著）
       await checkIntegrations(ctx, msg.roomId);
+      await resumeSequence(ctx, msg.roomId);
       return { message: toMessage(msg) };
     },
   }),
@@ -2413,6 +2718,7 @@ export const Actions = {
       "小米中轉回報進度：提示詞親眼確認已送到外部 AI 面前時回報 sent；登入失效、驗證、逾時等任何失敗回報 failed 並寫明卡在哪一步。工作室只認這個回報，不認口頭宣稱。",
     request: z.object({
       messageId: z.number().int().positive(),
+      attempt: z.number().int().nonnegative(),
       status: z.enum(["sent", "failed"]),
       detail: z.string().trim().max(500).default(""),
     }),
@@ -2425,34 +2731,36 @@ export const Actions = {
         .where(eq(schema.messages.id, args.messageId))
         .limit(1);
       if (!msg) return { ok: false, error: "找不到這張中轉卡" };
-      if (msg.authorKind !== "relay") {
-        return { ok: true, error: null }; // 回覆已入列，遲到的進度回報忽略
+      if (msg.authorKind !== "relay" || msg.relayAttempts !== args.attempt || !["dispatched", "sent", "agent", "api"].includes(msg.relayStatus ?? "")) {
+        return { ok: false, error: "派送已失效" };
       }
       if (args.status === "sent") {
-        await db
+        const updated = await db
           .update(schema.messages)
           .set({
             relayStatus: "sent",
             relayDispatchedAt: new Date(),
             relayDetail: args.detail || `已確認送到 ${msg.authorName}，等回覆`,
           })
-          .where(eq(schema.messages.id, msg.id));
+          .where(and(eq(schema.messages.id, msg.id), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, args.attempt), inArray(schema.messages.relayStatus, ["dispatched", "sent", "agent", "api"]))).returning();
+        if (!updated.length) return { ok: false, error: "派送已失效" };
         await logRelayEvent(ctx, msg, "已確認送達", args.detail);
         notifyClients(ctx);
         return { ok: true, error: null };
       }
       const detail = args.detail || "中轉失敗，原因未明";
-      await db
+      const updated = await db
         .update(schema.messages)
         .set({ relayStatus: "failed", relayDetail: detail })
-        .where(eq(schema.messages.id, msg.id));
+        .where(and(eq(schema.messages.id, msg.id), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, args.attempt), inArray(schema.messages.relayStatus, ["dispatched", "sent", "agent", "api"]))).returning();
+      if (!updated.length) return { ok: false, error: "派送已失效" };
       await logRelayEvent(ctx, msg, "中轉失敗", detail);
       await markWorkflowRelayFailed(ctx, msg);
       await markDebateRelayFailed(ctx, msg);
       await markGroupChatRelayFailed(ctx, msg);
       notifyClients(ctx);
       // 流程等這一棒：不阻塞，伺服器直接跳過並標未驗證、接下一棒。
-      // 辯論不同：停下等爸爸決定，不吞剩餘回合。
+      // 辯論不同：停下等使用者決定，不吞剩餘回合。
       try {
         const [room] = await db
           .select()
@@ -2469,6 +2777,7 @@ export const Actions = {
       }
       await dispatchNextQueued(ctx);
       await checkIntegrations(ctx, msg.roomId);
+      await resumeSequence(ctx, msg.roomId);
       return { ok: true, error: null };
     },
   }),
@@ -2506,15 +2815,10 @@ export const Actions = {
               : `已派工，正在等小米確認送到 ${member.name}，先不要重送以免重複。`,
           };
         }
-        // 已逾時未確認：先標失敗再重送，避免兩棒同時在瀏覽器裡打架
-        await db
-          .update(schema.messages)
-          .set({ relayStatus: "failed", relayDetail: "逾時未確認送達，重新派送" })
-          .where(eq(schema.messages.id, msg.id));
-        msg.relayStatus = "failed";
+        // 重送時由 dispatchRelay 原子取得新派送次數。
       }
       if (msg.relayAttempts >= 2) {
-        await logRelayEvent(ctx, msg, "重送達上限", "已重送 2 次，停手等爸爸決定");
+        await logRelayEvent(ctx, msg, "重送達上限", "已重送 2 次，停手等使用者決定");
         return {
           ok: false,
           error: `已重送 2 次達上限，先停手：請確認 ${member.name} 登入/驗證狀態，或跳過這一棒。`,
@@ -2534,19 +2838,22 @@ export const Actions = {
           .limit(1);
         const wf = room ? parseWorkflow(room.workflow) : null;
         const stage = wf?.stages[wf.currentStage];
-        if (wf && wf.status === "stopped" && stage?.waitingMessageId === msg.id) {
+        if (wf && room?.workflow && !wf.manualStop && wf.status === "stopped" && stage?.waitingMessageId === msg.id) {
           wf.status = "waiting";
-          await saveWorkflowRow(ctx, msg.roomId, wf);
+          await db.update(schema.rooms).set({ workflow: JSON.stringify(wf), updatedAt: new Date() })
+            .where(and(eq(schema.rooms.id, msg.roomId), eq(schema.rooms.workflow, room.workflow))).returning();
         }
-        const debate = await loadDebate(ctx, msg.roomId);
+        const debateRaw = await getMeta(ctx, debateKey(msg.roomId));
+        const debate = debateRaw ? debateDto.parse(JSON.parse(debateRaw)) : null;
         if (debate && debate.status === "stopped" && debate.waitingMessageId === msg.id) {
           debate.status = "waiting";
-          await saveDebate(ctx, msg.roomId, debate);
+          await replaceMetaState(ctx, debateKey(msg.roomId), debateRaw, debate);
         }
-        const chat = await loadGroupChat(ctx, msg.roomId);
+        const chatRaw = await getMeta(ctx, groupChatKey(msg.roomId));
+        const chat = chatRaw ? groupChatDto.parse(JSON.parse(chatRaw)) : null;
         if (chat && chat.status === "stopped" && chat.waitingMessageId === msg.id) {
           chat.status = "waiting";
-          await saveGroupChat(ctx, msg.roomId, chat);
+          await replaceMetaState(ctx, groupChatKey(msg.roomId), chatRaw, chat);
         }
       } catch {
         // 不擋重送本身
@@ -2567,6 +2874,7 @@ export const Actions = {
         .from(schema.messages)
         .where(eq(schema.messages.id, args.messageId))
         .limit(1);
+      if (!existing || existing.authorKind !== "relay") return { ok: false };
       await db
         .delete(schema.messages)
         .where(eq(schema.messages.id, args.messageId));
@@ -2596,23 +2904,27 @@ export const Actions = {
           ) {
             await advanceDebateInternal(ctx, existing.roomId);
           }
-          const chat = await loadGroupChat(ctx, existing.roomId);
+          const chatRaw = await getMeta(ctx, groupChatKey(existing.roomId));
+          const chat = chatRaw ? groupChatDto.parse(JSON.parse(chatRaw)) : null;
           if (
-            chat &&
+            chat && chatRaw &&
             (chat.status === "waiting" || chat.status === "stopped") &&
             chat.waitingMessageId === args.messageId
           ) {
             chat.skippedNames.push(existing.authorName);
             chat.status = "waiting";
-            await saveGroupChat(ctx, existing.roomId, chat);
-            await advanceGroupChatInternal(ctx, existing.roomId);
+            if (await replaceMetaState(ctx, groupChatKey(existing.roomId), chatRaw, chat))
+              await advanceGroupChatInternal(ctx, existing.roomId);
           }
         } catch {
           // 同 submitRelayReply：推進失敗由頁面端恢復入口接手。
         }
       }
       await dispatchNextQueued(ctx);
-      if (existing) await checkIntegrations(ctx, existing.roomId);
+      if (existing) {
+        await checkIntegrations(ctx, existing.roomId);
+        await resumeSequence(ctx, existing.roomId);
+      }
       return { ok: true };
     },
   }),
@@ -2640,179 +2952,238 @@ export const Actions = {
           ) {
             await advanceDebateInternal(ctx, existing.roomId);
           }
-          const chat = await loadGroupChat(ctx, existing.roomId);
+          const chatRaw = await getMeta(ctx, groupChatKey(existing.roomId));
+          const chat = chatRaw ? groupChatDto.parse(JSON.parse(chatRaw)) : null;
           if (
-            chat &&
+            chat && chatRaw &&
             (chat.status === "waiting" || chat.status === "stopped") &&
             chat.waitingMessageId === args.id
           ) {
             chat.skippedNames.push(existing.authorName);
             chat.status = "waiting";
-            await saveGroupChat(ctx, existing.roomId, chat);
-            await advanceGroupChatInternal(ctx, existing.roomId);
+            if (await replaceMetaState(ctx, groupChatKey(existing.roomId), chatRaw, chat))
+              await advanceGroupChatInternal(ctx, existing.roomId);
           }
         } catch {
           // 推進失敗由頁面端「繼續辯論」恢復。
         }
       }
       await dispatchNextQueued(ctx);
-      if (existing) await checkIntegrations(ctx, existing.roomId);
+      if (existing) {
+        await checkIntegrations(ctx, existing.roomId);
+        await resumeSequence(ctx, existing.roomId);
+      }
       return { ok: true };
     },
   }),
 
+  draftWorkflowStage: defineAction({
+    description: "由主 AI 為指定流程階段擬定工作指令、交付與派工理由。",
+    request: z.object({
+      task: z.string().trim().min(1).max(2000), key: plannedStageKey,
+      memberId: z.number().int().positive(), context: z.string().max(2000).optional(),
+    }),
+    response: z.object({ instruction: z.string(), deliverable: z.string(), reason: z.string(), generated: z.boolean() }),
+    async handler(ctx, args) {
+      const member = (await loadMembers(ctx)).find(m => m.id === args.memberId && m.enabled === 1);
+      if (!member) throw new Error("找不到這位成員");
+      const fallback = {
+        instruction: "", deliverable: "", reason: "主 AI 擬稿失敗，請重試", generated: false,
+      };
+      const schema = z.object({
+        instruction: z.string().trim().min(40).max(4000),
+        deliverable: z.string().trim().min(8).max(2000),
+        reason: z.string().trim().min(4).max(2000),
+      });
+      const system = "你是工作室主 AI。以繁體中文撰寫可直接派給成員的工作指令，明確界定工作範圍、完成條件及與前階段的關係。";
+      const prompt = `任務：${args.task}\n階段：${args.key}\n成員：${member.name}，角色：${member.role}，強項：${member.strengths}\n流程：${args.context || "未提供"}\n標示待更新的指令可能已不適用，請依目前成員與順序重新擬定。請為此成員擬定可直接執行的工作指令、可驗收的交付內容及派工理由。指令須包含本任務的具體工作範圍、操作步驟、應使用的前階段成果、交付格式與完成標準；審查須列檢查面向，查證須標明來源要求。避免只重述階段名稱或套用通用句。`;
+      const requestDraft = (text: string) => ctx.inference.complete(text, {
+        system, schema, timeout_secs: 90,
+      });
+      try {
+        let result: z.infer<typeof schema>;
+        try {
+          result = await requestDraft(prompt);
+        } catch (error) {
+          if (!(error instanceof z.ZodError)) return fallback;
+          const repairPrompt = `任務：${args.task}\n階段：${args.key}\n成員：${member.name}，角色：${member.role}，強項：${member.strengths}\n流程：${args.context || "未提供"}\n待更新指令僅供參考。上一份擬稿格式不合規，請修正並完整填入工作指令、交付內容與派工理由。工作指令至少 40 字，結合任務與成員能力，寫明具體步驟、前階段材料、交付格式與完成標準；不可套用通用句。`;
+          result = await requestDraft(repairPrompt);
+        }
+        return { ...result, generated: true };
+      } catch { return fallback; }
+    },
+  }),
+
+  draftWorkflowStages: defineAction({
+    description: "一次為最多三個受影響階段擬定工作指令。",
+    request: z.object({
+      task: z.string().trim().min(1).max(2000), context: z.string().max(2000),
+      items: z.array(z.object({ index: z.number().int().nonnegative(), key: plannedStageKey,
+        memberId: z.number().int().positive() })).min(1).max(3),
+    }),
+    response: z.object({ generated: z.boolean(), drafts: z.array(z.object({
+      index: z.number().int(), instruction: z.string(), deliverable: z.string(), reason: z.string(),
+    })) }),
+    async handler(ctx, args) {
+      const members = await loadMembers(ctx);
+      if (new Set(args.items.map(i => i.index)).size !== args.items.length ||
+          args.items.some(i => !members.some(m => m.id === i.memberId && m.enabled === 1)))
+        return { generated: false, drafts: [] };
+      const items = args.items.map(i => {
+        const m = members.find(m => m.id === i.memberId)!;
+        return { index: i.index, key: i.key, name: m.name, role: m.role, strengths: m.strengths };
+      });
+      const schema = z.object({ drafts: z.array(z.object({
+        index: z.number().int(), instruction: z.string().trim().min(40).max(4000),
+        deliverable: z.string().trim().min(8).max(2000), reason: z.string().trim().min(4).max(2000),
+      })).min(1).max(3) });
+      const system = "你是工作室主 AI。用繁體中文為指定階段擬稿。";
+      const itemJson = JSON.stringify(items);
+      const prompt = `任務：${args.task}\n流程：${args.context}\n項目：${itemJson}\n依 index 順序擬稿；標示待更新的指令僅供參考，依目前成員與順序重寫。同批前階段的交付若有更新，後階段應採用新安排。為每個項目依成員能力撰寫工作指令、交付內容及派工理由，保留 index。指令須具體包含工作範圍、步驟、前階段材料、交付格式與完成標準。審查列檢查面向，查證列來源要求。不要套用通用句。`;
+      const requestDrafts = (text: string) => ctx.inference.complete(text, {
+        system, schema, timeout_secs: 90,
+      });
+      const validateDrafts = (result: z.infer<typeof schema>) => {
+        if (result.drafts.length !== args.items.length ||
+            new Set(result.drafts.map(d => d.index)).size !== args.items.length ||
+            result.drafts.some(d => !args.items.some(i => i.index === d.index)))
+          throw new Error("無效草稿索引");
+        return result;
+      };
+      const invalidDrafts = (error: unknown) => error instanceof z.ZodError ||
+        (error instanceof Error && error.message === "無效草稿索引");
+      try {
+        let result: z.infer<typeof schema>;
+        try {
+          result = validateDrafts(await requestDrafts(prompt));
+        } catch (error) {
+          if (!invalidDrafts(error)) return { generated: false, drafts: [] };
+          const repairPrompt = `任務：${args.task}\n流程：${args.context}\n項目：${itemJson}\n待更新指令僅供參考，依 index 順序使用同批前階段的新交付。上一份批次擬稿格式、數量或 index 不合規。請只重產這些項目，逐項回傳且每個 index 必須與項目完全一致；每階段工作指令至少 40 字，包含具體步驟、前階段材料、交付格式與完成標準，理由和交付內容不可空白。`;
+          result = validateDrafts(await requestDrafts(repairPrompt));
+        }
+        return { generated: true, drafts: result.drafts };
+      } catch { return { generated: false, drafts: [] }; }
+    },
+  }),
+
   planWorkflow: defineAction({
-    description:
-      "按缺口派工（辯論結論）：預設直達，簡單任務主持自己執行、不加審查；需要補位才邀一位執行，產出風險高才加一位審查，最後主持只交一份最終版。不跑全員討論、不跑固定管線。逾時/失敗不阻塞，跳過並標未驗證。",
+    description: "主 AI 依任務規劃階段與成員；使用者可在開始前修改階段、順序與人選。",
     request: z.object({
       roomId: z.number().int().positive(),
       task: z.string().trim().min(1).max(2000),
+      previewOnly: z.boolean().optional(),
+      postTask: z.boolean().optional(),
+      stages: z.array(z.object({
+        key: plannedStageKey,
+        memberIds: z.array(z.number().int().positive()).length(1),
+        reason: z.string().max(2000),
+        deliverable: z.string().max(2000),
+        instruction: z.string().min(1).max(4000),
+      })).min(1).max(12).optional(),
     }),
     response: z.object({ workflow: workflowDto }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const [room] = await db
-        .select()
-        .from(schema.rooms)
-        .where(eq(schema.rooms.id, args.roomId))
-        .limit(1);
+      const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)).limit(1);
       if (!room) throw new Error("找不到這個房間");
-      const joined = (await loadMembers(ctx)).filter((m) => m.enabled === 1);
-      if (joined.length === 0) throw new Error("還沒有成員加入聊天室");
-      const host = joined.find((m) => m.kind === "builtin") ?? joined[0];
+      const joined = (await loadMembers(ctx)).filter(m => m.enabled === 1);
+      const host = joined.find(m => m.kind === "builtin") ?? joined[0];
       if (!host) throw new Error("還沒有成員加入聊天室");
-
-      const byRole = (roles: string[]) =>
-        joined.find((m) => m.id !== host.id && roles.some((r) => m.role.includes(r)));
-      const fallbackExecutor = byRole(["執行"]) ?? host;
-      const fallbackReviewer = joined.find(
-        (m) =>
-          m.id !== fallbackExecutor.id &&
-          m.id !== host.id &&
-          ["審查", "批評", "推理"].some((r) => m.role.includes(r)),
-      );
-      // review.memberId=0 表示不需要審查（簡單任務預設直達，不加棒次）。
-      const fallbackPlan = {
-        summary: "按缺口派工：一位執行，風險高才加審查，主持收尾交一份最終版。",
-        execute: {
-          memberId: fallbackExecutor.id,
-          reason:
-            fallbackExecutor.id === host.id
-              ? "簡單任務預設直達，主持直接執行"
-              : "角色與強項最適合落實產出",
-        },
-        review: fallbackReviewer
-          ? { memberId: fallbackReviewer.id, reason: "產出需要獨立檢查漏洞" }
-          : { memberId: 0, reason: "不需要審查" },
-      };
-
-      let plan = fallbackPlan;
-      try {
-        const roster = joined
-          .map(
-            (m) =>
-              `- id=${m.id} ${m.name}｜角色：${m.role}｜強項：${m.strengths || "未填"}｜成本/額度：${m.costNote || "未填"}｜接入：${m.kind === "builtin" ? "已接入直接發言（主持）" : `${m.accessNote}${isApiMember(m) ? "（自動回覆，快）" : "（小米中轉，較慢）"}`}`,
-          )
-          .join("\n");
-        const assign = z.object({ memberId: z.number(), reason: z.string() });
-        const out = await ctx.inference.complete(
-          `任務：${args.task}\n${room.brief.trim() ? `房間任務目標：${room.brief.trim()}\n` : ""}\n已加入成員：\n${roster}\n\n按缺口派工（不要全員討論、不要固定管線）：\n1. 執行只選一位。簡單任務選主持 ${host.name}（id=${host.id}）直接執行（預設直達）；只有事實/能力有缺口、或某位強項明顯更適合，才選那位。外部成員中轉較耗時間，急件或小任務優先已接入者。\n2. 審查只在產出風險高（程式、數字、日期、事實查證、重大決策）時才加一位，且不能與執行者同一人；不需要就 memberId=0。\n3. 每個理由一句話：為什麼需要他、交付什麼。summary 一句話說明這次為什麼這樣派（或為什麼不用邀人）。`,
-          {
-            system:
-              "你是多 AI 工作室的派工主持。只從名單中選人，memberId 必須是名單中的 id 或 0（不審查）。理由用台灣繁體中文，簡短具體。",
-            schema: z.object({
-              summary: z.string(),
-              execute: assign,
-              review: assign,
-            }),
-            timeout_secs: 90,
-          },
-        );
-        const valid = (id: number) => joined.some((m) => m.id === id);
-        const execute = valid(out.execute.memberId)
-          ? out.execute
-          : fallbackPlan.execute;
-        const review =
-          out.review.memberId === 0
-            ? { memberId: 0, reason: out.review.reason.trim() || "不需要審查" }
-            : valid(out.review.memberId) && out.review.memberId !== execute.memberId
-              ? out.review
-              : fallbackPlan.review.memberId !== execute.memberId
-                ? fallbackPlan.review
-                : { memberId: 0, reason: "不需要審查" };
-        plan = {
-          summary: out.summary.trim() || fallbackPlan.summary,
-          execute,
-          review,
-        };
-      } catch {
-        plan = fallbackPlan;
-      }
-
-      const nameOf = (id: number) =>
-        joined.find((m) => m.id === id)?.name ?? "成員";
-      const stage = (
-        key: z.infer<typeof workflowStageDto>["key"],
-        label: string,
-        picks: Array<{ memberId: number; reason: string }>,
-        status: z.infer<typeof workflowStageDto>["status"],
-      ): z.infer<typeof workflowStageDto> => ({
-        key,
-        label,
-        memberIds: picks.map((p) => p.memberId),
-        memberNames: picks.map((p) => nameOf(p.memberId)),
-        reason: picks.map((p) => `${nameOf(p.memberId)}：${p.reason}`).join("；"),
-        status,
-        progress: 0,
-        waitingMessageId: null,
-        waitingSince: null,
+      const labels = {
+        analyze: "需求分析", research: "資料查證", plan: "規劃", execute: "執行",
+        review: "審查", improve: "修改", retro: "整合交付",
+      } as const;
+      const stageSpec = z.object({
+        key: plannedStageKey,
+        memberIds: z.array(z.number()).length(1),
+        reason: z.string().trim().min(4).max(2000), deliverable: z.string().trim().min(8).max(2000), instruction: z.string().trim().min(40).max(4000),
       });
-
-      const needsReview = plan.review.memberId > 0;
-      const hostExecutes = plan.execute.memberId === host.id;
-      const stages: Array<z.infer<typeof workflowStageDto>> = [
-        stage("assign", "派工", [{ memberId: host.id, reason: plan.summary }], "done"),
-        stage("execute", "執行", [plan.execute], "pending"),
-      ];
-      if (needsReview) {
-        stages.push(stage("review", "審查", [plan.review], "pending"));
+      type Spec = z.infer<typeof stageSpec>;
+      const fallback: Spec[] = [{
+        key: "execute", memberIds: [host.id], reason: "由主持直接處理；自動規劃未取得有效結果",
+        deliverable: "完成任務要求的成果", instruction: `執行任務：${args.task}。交付可直接使用的成果。`,
+      }];
+      let specs: Spec[] = args.stages ?? fallback;
+      let summary = "依使用者確認的安排執行";
+      if (!args.stages) {
+        try {
+          const roster = joined.map(m =>
+            `- id=${m.id} ${m.name}｜角色：${m.role}｜強項：${m.strengths || "未填"}｜成本：${m.costNote || "未填"}`
+          ).join("\n");
+          const schema = z.object({ summary: z.string(), stages: z.array(stageSpec).min(1).max(11) });
+          const system = "你是工作室主 AI，規劃符合任務需求的流程。用繁體中文描述每階段的責任與交付。";
+          const requestPlan = (prompt: string) => ctx.inference.complete(prompt, {
+            system, schema, timeout_secs: 90,
+          });
+          const validatePlan = (out: z.infer<typeof schema>) => {
+            if (out.stages.some(st => st.memberIds.some(id => !joined.some(m => m.id === id)) ||
+              new Set(st.memberIds).size !== st.memberIds.length || !st.reason.trim() || !st.deliverable.trim() || !st.instruction.trim()))
+              throw new Error("無效階段");
+            return out;
+          };
+          const invalidPlan = (error: unknown) => error instanceof z.ZodError ||
+            (error instanceof Error && error.message === "無效階段");
+          const prompt = `任務：${args.task}\n房間目標：${room.brief}\n成員：\n${roster}\n
+依任務選擇必要階段並排列順序。可用階段：analyze 需求分析、research 資料查證、plan 規劃、execute 執行、review 審查、improve 修改、retro 收尾。
+優先選最少必要階段，通常 1 至 3 階段。簡單任務直接執行；需要外部證據才查證，需要拆解才規劃，風險高才審查。避免需求分析與規劃重複；只有確需獨立修訂才安排修改。若執行後以審查結束，且任務需要可用成品，安排主持整合交付；最後一棒須交付完整可用成果。不要為了湊階段而派工。每階段依角色與強項指定一位成員；需要不同成員接續時新增階段。審查者盡量獨立於執行者。首次規劃就完成每階段工作指令。指令須結合本次任務與指定成員，寫清楚具體工作範圍、操作步驟、引用哪些前階段成果、交付格式及完成標準。審查列出檢查面向，查證列出來源要求；沒有可核對來源時標示待查證，不得宣稱已查證；避免通用模板、重述任務或只寫「完成本階段」。交付需可驗收，理由說明成員強項如何適配。只使用名單中的 id。`;
+          let out: z.infer<typeof schema>;
+          try {
+            out = validatePlan(await requestPlan(prompt));
+          } catch (error) {
+            if (!invalidPlan(error)) throw error;
+            // 只在結構或欄位不合規時讓主 AI 修正一次；連線等服務錯誤不重送。
+            const repairPrompt = `任務：${args.task}\n房間目標：${room.brief}\n成員：\n${roster}\n剛才的規劃格式或欄位不合規。請重新產生完整規劃：只使用名單中的成員 id，每階段指定一位成員，理由與交付內容不可空白，工作指令至少 40 字且須包含具體步驟、前階段材料、交付格式和完成標準。依任務只選必要階段，通常 1 至 3 個；不要輸出通用模板。`;
+            out = validatePlan(await requestPlan(repairPrompt));
+          }
+          specs = out.stages;
+          summary = out.summary;
+        } catch (error) {
+          if (error instanceof z.ZodError || (error instanceof Error && error.message === "無效階段"))
+            throw new Error("主 AI 回傳的派工資料不完整，請重新規劃。");
+          throw new Error("主 AI 規劃服務暫時無法使用，請稍後重試。");
+        }
       }
-      // 主持自己執行又不需審查時，執行產出就是最終版，不再多一棒收尾。
-      if (!hostExecutes || needsReview) {
-        stages.push(
-          stage("retro", "主持收尾", [
-            { memberId: host.id, reason: "整合成果，只交一份最終版；未完成的標未驗證" },
-          ], "pending"),
-        );
+      // 執行後若以審查結束，補上可編輯的交付階段，讓使用者取得修訂後成品。
+      if (!args.stages && specs.length < 12 && specs.at(-1)?.key === "review" &&
+          specs.some(st => st.key === "execute" || st.key === "improve")) {
+        specs.push({ key: "retro", memberIds: [host.id], reason: "由主持將成果與審查意見整合交付",
+          deliverable: "可直接使用的完整最終版",
+          instruction: `任務：${args.task}。閱讀前面執行成果與審查意見，採納會影響結果的修正，保留有效內容，交付完整可直接使用的最終版。若有未完成或無法驗證事項，在末尾簡短標示；不要重述各成員的討論。` });
       }
-
-      const workflow: z.infer<typeof workflowDto> = {
-        task: args.task,
-        status: "running",
-        currentStage: 0,
-        stages,
-      };
-
-      await db
-        .update(schema.rooms)
-        .set({ workflow: JSON.stringify(workflow), updatedAt: new Date() })
-        .where(eq(schema.rooms.id, args.roomId));
-
-      const lines = workflow.stages
-        .map(
-          (st) =>
-            `- **${st.label}** → ${st.memberNames.join("、")}（${st.reason}）`,
-        )
-        .join("\n");
+      if (specs.some(st => st.memberIds.some(id => !joined.some(m => m.id === id)) ||
+        new Set(st.memberIds).size !== st.memberIds.length)) throw new Error("成員已變更或重複，請重新選擇");
+      const stages: Array<z.infer<typeof workflowStageDto>> = [{
+        key: "assign", label: "派工", memberIds: [host.id], memberNames: [host.name],
+        reason: summary, deliverable: "確認流程安排", status: "done", progress: 0, waitingMessageId: null,
+      }, ...specs.map(st => ({
+        ...st, label: labels[st.key], memberNames: st.memberIds.map(id => joined.find(m => m.id === id)!.name),
+        status: "pending" as const, progress: 0, waitingMessageId: null, waitingSince: null,
+      }))];
+      const workflow: z.infer<typeof workflowDto> = { runId: crypto.randomUUID(), task: args.task, status: "running", currentStage: 0, stages };
+      if (args.previewOnly) return { workflow };
+      const startLease = await claimRunLease(ctx, "conversation_start:" + args.roomId);
+      if (!startLease) throw new Error("另一個啟動請求正在處理");
+      try {
+        if (await otherActiveRun(ctx, args.roomId, "workflow")) throw new Error("房間已有其他工作進行中");
+        const [current] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)).limit(1);
+        if (!current) throw new Error("找不到這個房間");
+        const existing = parseWorkflow(current.workflow);
+        if (existing && existing.status !== "done" && !existing.manualStop) throw new Error("房間已有流程進行中");
+        const condition = current.workflow === null ? isNull(schema.rooms.workflow) : eq(schema.rooms.workflow, current.workflow);
+        const changed = await db.update(schema.rooms).set({ workflow: JSON.stringify(workflow), updatedAt: new Date() })
+          .where(and(eq(schema.rooms.id, args.roomId), condition)).returning();
+        if (!changed.length) throw new Error("流程狀態已變更，請重試");
+      } finally { await startLease.release(); }
+      if (args.postTask) {
+        await db.insert(schema.messages).values({ roomId: args.roomId, authorKind: "user", memberId: null,
+          authorName: "使用者", authorColor: "#e8ecf4", body: args.task, mode: null, relayStatus: null,
+          replyToId: null, replyToAuthor: "", replyToExcerpt: "" });
+      }
+      const lines = stages.map(st => `- **${st.label}** → ${st.memberNames.join("、")}（${st.reason}）`).join("\n");
       await db.insert(schema.messages).values({
-        roomId: args.roomId,
-        authorKind: host.kind === "builtin" ? "member" : "system",
-        memberId: host.id,
-        authorName: host.name,
-        authorColor: host.color,
-        body: `**派工表**（按缺口邀人，不跑全員討論）\n任務：${args.task}\n${lines}\n有人逾時或失敗不阻塞：跳過並標「未驗證」，最後只交一份最終版。`,
-        mode: "split",
-        relayStatus: null,
+        roomId: args.roomId, authorKind: host.kind === "builtin" ? "member" : "system",
+        memberId: host.id, authorName: host.name, authorColor: host.color,
+        body: `**派工表**\n任務：${args.task}\n${lines}`, mode: "split", relayStatus: null,
       });
       notifyClients(ctx);
       return { workflow };
@@ -2829,7 +3200,7 @@ export const Actions = {
       error: z.string().nullable(),
     }),
     async handler(ctx, args) {
-      const result = await advanceWorkflowInternal(ctx, args.roomId);
+      const result = await advanceWorkflowInternal(ctx, args.roomId, true);
       return {
         ok: result.error === null || result.error === "流程進行中",
         workflow: result.workflow,
@@ -2861,23 +3232,19 @@ export const Actions = {
       if (!stage || stage.status === "done") {
         return { ok: false, workflow: wf, error: "目前沒有可跳過的一棒" };
       }
-      if (stage.waitingMessageId) {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, stage.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, stage.waitingMessageId));
-        if (waiting) await logRelayEvent(ctx, waiting, "流程跳過這一棒");
-      }
+      const waitingId = stage.waitingMessageId;
       stage.progress += 1;
+      stage.skipped = (stage.skipped ?? 0) + 1;
       stage.waitingMessageId = null;
       stage.waitingSince = null;
       stage.status = "pending";
       wf.status = "running";
-      await saveWorkflowRow(ctx, args.roomId, wf);
+      wf.manualStop = false;
+      const changed = await db.update(schema.rooms).set({ workflow: JSON.stringify(wf), updatedAt: new Date() })
+        .where(and(eq(schema.rooms.id, args.roomId), eq(schema.rooms.workflow, room.workflow!))).returning();
+      if (!changed.length) return { ok: false, workflow: wf, error: "流程狀態已變更" };
+      await cancelPendingRelay(ctx, waitingId, "流程跳過這一棒");
+      notifyClients(ctx);
       await dispatchNextQueued(ctx);
       const result = await advanceWorkflowInternal(ctx, args.roomId);
       return {
@@ -2885,6 +3252,26 @@ export const Actions = {
         workflow: result.workflow ?? wf,
         error: result.error,
       };
+    },
+  }),
+
+  stopWorkflow: defineAction({
+    description: "停止目前流程，保留已完成成果。",
+    request: z.object({ roomId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)).limit(1);
+      const wf = room && parseWorkflow(room.workflow);
+      if (!wf || !room.workflow) return { ok: false };
+      wf.status = "stopped";
+      wf.manualStop = true;
+      const stage = wf.stages[wf.currentStage];
+      if (stage?.status === "running") stage.status = "pending";
+      const changed = await db.update(schema.rooms).set({ workflow: JSON.stringify(wf), updatedAt: new Date() })
+        .where(and(eq(schema.rooms.id, args.roomId), eq(schema.rooms.workflow, room.workflow))).returning();
+      notifyClients(ctx);
+      return { ok: changed.length > 0 };
     },
   }),
 
@@ -2896,24 +3283,27 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await ctx
-        .db<typeof schema>()
-        .update(schema.rooms)
-        .set({ workflow: JSON.stringify(args.workflow), updatedAt: new Date() })
-        .where(eq(schema.rooms.id, args.roomId));
-      notifyClients(ctx);
-      return { ok: true };
+      const db = ctx.db<typeof schema>();
+      const [room] = await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)).limit(1);
+      const current = room ? parseWorkflow(room.workflow) : null;
+      if (!room?.workflow || !current || current.manualStop || current.status === "done" ||
+          current.runId !== args.workflow.runId || args.workflow.currentStage < current.currentStage) return { ok: false };
+      const changed = await db.update(schema.rooms).set({ workflow: JSON.stringify(args.workflow), updatedAt: new Date() })
+        .where(and(eq(schema.rooms.id, args.roomId), eq(schema.rooms.workflow, room.workflow))).returning();
+      if (changed.length) notifyClients(ctx);
+      return { ok: changed.length > 0 };
     },
   }),
 
   startDebate: defineAction({
     description:
-      "開始多回合交叉辯論：爸爸說「N回合辯論」時呼叫，伺服器逐回合推進（每回合每位參與者依序發言一次，正/反方交替），外部成員回覆一到自動接下一棒，跑滿 N 回合後小米裁判總結。不要用 runTurn 一輪一輪手動叫。",
+      "開始多回合交叉辯論：使用者說「N回合辯論」時呼叫，伺服器逐回合推進（每回合每位參與者依序發言一次，正/反方交替），外部成員回覆一到自動接下一棒，跑滿 N 回合後小米裁判總結。不要用 runTurn 一輪一輪手動叫。",
     request: z.object({
       roomId: z.number().int().positive(),
       topic: z.string().trim().min(1).max(2000),
       rounds: z.number().int().min(2).max(10),
       memberIds: z.array(z.number().int().positive()).min(2).max(10),
+      sides: z.array(z.enum(["正方", "反方"])).optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -2921,6 +3311,9 @@ export const Actions = {
       error: z.string().nullable(),
     }),
     async handler(ctx, args) {
+      const lease = await claimRunLease(ctx, "conversation_start:" + args.roomId);
+      if (!lease) return { ok: false, debate: null, error: "另一個啟動請求正在處理" };
+      try {
       const db = ctx.db<typeof schema>();
       const [room] = await db
         .select()
@@ -2928,6 +3321,7 @@ export const Actions = {
         .where(eq(schema.rooms.id, args.roomId))
         .limit(1);
       if (!room) return { ok: false, debate: null, error: "找不到這個房間" };
+      if (await otherActiveRun(ctx, args.roomId, "debate")) return { ok: false, debate: null, error: "房間已有其他工作進行中" };
       const chat = await loadGroupChat(ctx, args.roomId);
       if (chat && chat.status !== "done") {
         return {
@@ -2937,19 +3331,40 @@ export const Actions = {
         };
       }
       const all = await loadMembers(ctx);
+      const priorRaw = await getMeta(ctx, debateKey(args.roomId));
+      const prior = priorRaw ? debateDto.parse(JSON.parse(priorRaw)) : null;
+      if (prior && prior.status !== "done") {
+        return { ok: false, debate: prior, error: "已有辯論進行中，請先停止目前辯論。" };
+      }
+      if (new Set(args.memberIds).size !== args.memberIds.length ||
+          (args.sides && (args.sides.length !== args.memberIds.length ||
+            !args.sides.includes("正方") || !args.sides.includes("反方")))) {
+        return { ok: false, debate: null, error: "請分別指定至少一位正方與反方，成員不可重複。" };
+      }
       const participants = [...new Set(args.memberIds)]
         .map((id) => all.find((m) => m.id === id && m.enabled === 1))
         .filter((m): m is MemberRow => Boolean(m));
-      if (participants.length < 2) {
+      if (participants.length < 2 || participants.length !== args.memberIds.length) {
         return { ok: false, debate: null, error: "辯論至少要 2 位已加入的成員" };
+      }
+      const assigned = participants.map((member, i) => ({
+        member, side: args.sides?.[i] ?? (i % 2 === 0 ? "正方" as const : "反方" as const),
+      }));
+      const pro = assigned.filter(p => p.side === "正方");
+      const con = assigned.filter(p => p.side === "反方");
+      const ordered: typeof assigned = [];
+      for (let i = 0; i < Math.max(pro.length, con.length); i++) {
+        const positive = pro[i], negative = con[i];
+        if (positive) ordered.push(positive);
+        if (negative) ordered.push(negative);
       }
       const host = all.find((m) => m.kind === "builtin") ?? participants[0];
       const debate: Debate = {
         topic: args.topic,
         rounds: args.rounds,
-        memberIds: participants.map((m) => m.id),
-        memberNames: participants.map((m) => m.name),
-        sides: participants.map((_, i) => (i % 2 === 0 ? "正方" : "反方")),
+        memberIds: ordered.map(p => p.member.id),
+        memberNames: ordered.map(p => p.member.name),
+        sides: ordered.map(p => p.side),
         round: 1,
         progress: 0,
         phase: "debate",
@@ -2958,9 +3373,10 @@ export const Actions = {
         waitingSince: null,
         announcedRound: 0,
       };
-      await saveDebate(ctx, args.roomId, debate);
+      if (!await replaceMetaState(ctx, debateKey(args.roomId), priorRaw, debate))
+        return { ok: false, debate: null, error: "辯論狀態已變更，請重試" };
       const sideLine = (side: "正方" | "反方") =>
-        participants.filter((_, i) => debate.sides[i] === side).map((m) => m.name).join("、");
+        assigned.filter(p => p.side === side).map(p => p.member.name).join("、");
       await db.insert(schema.messages).values({
         roomId: args.roomId,
         authorKind: "system",
@@ -2978,6 +3394,7 @@ export const Actions = {
         debate: result.debate ?? debate,
         error: result.error,
       };
+      } finally { await lease.release(); }
     },
   }),
 
@@ -3001,84 +3418,43 @@ export const Actions = {
   }),
 
   skipDebateTurn: defineAction({
-    description:
-      "跳過辯論目前卡住的一棒（取消其待回覆中轉卡），伺服器接著推進下一位/下一回合。",
+    description: "跳過辯論目前卡住的一棒。",
     request: z.object({ roomId: z.number().int().positive() }),
-    response: z.object({
-      ok: z.boolean(),
-      debate: debateDto.nullable(),
-      error: z.string().nullable(),
-    }),
+    response: z.object({ ok: z.boolean(), debate: debateDto.nullable(), error: z.string().nullable() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const debate = await loadDebate(ctx, args.roomId);
-      if (!debate) return { ok: false, debate: null, error: "找不到進行中的辯論" };
-      if (debate.status === "done") return { ok: false, debate, error: "辯論已結束" };
-      if (debate.waitingMessageId) {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, debate.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, debate.waitingMessageId));
-        if (waiting) await logRelayEvent(ctx, waiting, "辯論跳過這一棒");
-        debate.waitingMessageId = null;
-        debate.waitingSince = null;
-        if (debate.phase === "verdict") {
-          debate.status = "done";
-          await saveDebate(ctx, args.roomId, debate);
-          await dispatchNextQueued(ctx);
-          return { ok: true, debate, error: null };
-        }
-        debate.progress += 1;
-      }
-      debate.status = "running";
-      await saveDebate(ctx, args.roomId, debate);
-      await dispatchNextQueued(ctx);
+      const key = debateKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      const debate = raw ? debateDto.parse(JSON.parse(raw)) : null;
+      if (!debate || !raw || !debate.waitingMessageId || debate.status === "done")
+        return { ok: false, debate, error: "目前沒有可跳過的一棒" };
+      const waitingId = debate.waitingMessageId;
+      debate.waitingMessageId = null;
+      debate.waitingSince = null;
+      if (debate.phase === "verdict") debate.status = "done";
+      else { debate.progress++; debate.status = "running"; }
+      try { await metaVersionGuard(ctx, key, raw).save(debate); }
+      catch { return { ok: false, debate, error: "辯論狀態已變更" }; }
+      await cancelPendingRelay(ctx, waitingId, "辯論跳過這一棒");
+      if (debate.status === "done") return { ok: true, debate, error: null };
       const result = await advanceDebateInternal(ctx, args.roomId);
-      return {
-        ok: result.error === null || result.error === "辯論進行中",
-        debate: result.debate ?? debate,
-        error: result.error,
-      };
+      return { ok: !result.error || result.error === "辯論進行中", debate: result.debate ?? debate, error: result.error };
     },
   }),
 
   stopDebate: defineAction({
-    description: "停止多回合辯論（取消待回覆的那一棒），已完成的回合保留在紀錄裡。",
+    description: "停止辯論並保留已完成訊息。",
     request: z.object({ roomId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const debate = await loadDebate(ctx, args.roomId);
-      if (debate?.waitingMessageId) {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, debate.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, debate.waitingMessageId));
-        if (waiting) await logRelayEvent(ctx, waiting, "辯論已停止，取消派送");
-      }
-      if (debate) {
-        const members = await loadMembers(ctx);
-        const host = members.find((m) => m.kind === "builtin") ?? members[0];
-        await db.insert(schema.messages).values({
-          roomId: args.roomId,
-          authorKind: "system",
-          memberId: host?.id ?? null,
-          authorName: host?.name ?? "工作室",
-          authorColor: host?.color ?? "#94a0b8",
-          body: `辯論已停止（原定 ${debate.rounds} 回合，停在第 ${Math.min(debate.round, debate.rounds)} 回合）。`,
-          mode: "debate",
-          relayStatus: null,
-        });
-      }
-      await clearDebateState(ctx, args.roomId);
+      const key = debateKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      if (!raw) return { ok: true };
+      const debate = debateDto.parse(JSON.parse(raw));
+      const removed = await ctx.db<typeof schema>().delete(schema.meta)
+        .where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+      if (!removed.length) return { ok: false };
+      await cancelPendingRelay(ctx, debate.waitingMessageId, "辯論已停止，取消派送");
+      notifyClients(ctx);
       await dispatchNextQueued(ctx);
       return { ok: true };
     },
@@ -3089,14 +3465,20 @@ export const Actions = {
     request: z.object({ roomId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await clearDebateState(ctx, args.roomId);
-      return { ok: true };
+      const key = debateKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      if (!raw) return { ok: true };
+      if (debateDto.parse(JSON.parse(raw)).status !== "done") return { ok: false };
+      const removed = await ctx.db<typeof schema>().delete(schema.meta)
+        .where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+      if (removed.length) notifyClients(ctx);
+      return { ok: removed.length > 0 };
     },
   }),
 
   startGroupChat: defineAction({
     description:
-      "開始群聊：爸爸說「群聊／你們聊天／隨便聊一下／聊 N 分鐘」時呼叫，伺服器逐回合推進（每回合每位參與者依序接話一次，後一位看得到前面剛說的），外部成員回覆一到自動接下一棒，跑滿回合數才停。不要用 runTurn 一位一位手動叫，也不要只由小米一人回。",
+      "開始群聊：使用者說「群聊／你們聊天／隨便聊一下／聊 N 分鐘」時呼叫，伺服器逐回合推進（每回合每位參與者依序接話一次，後一位看得到前面剛說的），外部成員回覆一到自動接下一棒，跑滿回合數才停。不要用 runTurn 一位一位手動叫，也不要只由小米一人回。",
     request: z.object({
       roomId: z.number().int().positive(),
       topic: z.string().trim().min(1).max(2000),
@@ -3109,6 +3491,9 @@ export const Actions = {
       error: z.string().nullable(),
     }),
     async handler(ctx, args) {
+      const lease = await claimRunLease(ctx, "conversation_start:" + args.roomId);
+      if (!lease) return { ok: false, groupChat: null, error: "另一個啟動請求正在處理" };
+      try {
       const db = ctx.db<typeof schema>();
       const [room] = await db
         .select()
@@ -3116,6 +3501,7 @@ export const Actions = {
         .where(eq(schema.rooms.id, args.roomId))
         .limit(1);
       if (!room) return { ok: false, groupChat: null, error: "找不到這個房間" };
+      if (await otherActiveRun(ctx, args.roomId, "chat")) return { ok: false, groupChat: null, error: "房間已有其他工作進行中" };
       const debate = await loadDebate(ctx, args.roomId);
       if (debate && debate.status !== "done") {
         return {
@@ -3131,19 +3517,9 @@ export const Actions = {
       if (participants.length < 2) {
         return { ok: false, groupChat: null, error: "群聊至少要 2 位已加入的成員" };
       }
-      // 舊群聊還等著一棒就先取消那張卡，不讓它之後冒出來插話。
-      const old = await loadGroupChat(ctx, args.roomId);
-      if (old?.waitingMessageId && old.status !== "done") {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, old.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, old.waitingMessageId));
-        if (waiting) await logRelayEvent(ctx, waiting, "新群聊開始，取消舊派送");
-      }
+      const priorRaw = await getMeta(ctx, groupChatKey(args.roomId));
+      const old = priorRaw ? groupChatDto.parse(JSON.parse(priorRaw)) : null;
+      if (old && old.status !== "done") return { ok: false, groupChat: old, error: "已有群聊進行中，請先停止" };
       const host = all.find((m) => m.kind === "builtin") ?? participants[0];
       const chat: GroupChat = {
         topic: args.topic,
@@ -3158,14 +3534,15 @@ export const Actions = {
         announcedRound: 1,
         skippedNames: [],
       };
-      await saveGroupChat(ctx, args.roomId, chat);
+      if (!await replaceMetaState(ctx, groupChatKey(args.roomId), priorRaw, chat))
+        return { ok: false, groupChat: null, error: "群聊狀態已變更，請重試" };
       await db.insert(schema.messages).values({
         roomId: args.roomId,
         authorKind: "system",
         memberId: host?.id ?? null,
         authorName: host?.name ?? "工作室",
         authorColor: host?.color ?? "#94a0b8",
-        body: `**群聊開始：共 ${args.rounds} 回合**\n${chat.memberNames.join("、")} 依序接話，每位都參與；外部成員回覆一到自動接下一位，不用爸爸守著。中途想停就按群聊列的「停止群聊」，或直接打「停止群聊」。`,
+        body: `**群聊開始：共 ${args.rounds} 回合**\n${chat.memberNames.join("、")} 依序接話，每位都參與；外部成員回覆一到自動接下一位，不用使用者守著。中途想停就按群聊列的「停止群聊」，或直接打「停止群聊」。`,
         mode: "discuss",
         relayStatus: null,
       });
@@ -3176,6 +3553,7 @@ export const Actions = {
         groupChat: result.groupChat ?? chat,
         error: result.error,
       };
+      } finally { await lease.release(); }
     },
   }),
 
@@ -3199,81 +3577,44 @@ export const Actions = {
   }),
 
   skipGroupChatTurn: defineAction({
-    description:
-      "跳過群聊目前卡住的一棒（取消其待回覆中轉卡並記錄未參與），伺服器接著推進下一位/下一回合。",
+    description: "跳過群聊目前卡住的一棒。",
     request: z.object({ roomId: z.number().int().positive() }),
-    response: z.object({
-      ok: z.boolean(),
-      groupChat: groupChatDto.nullable(),
-      error: z.string().nullable(),
-    }),
+    response: z.object({ ok: z.boolean(), groupChat: groupChatDto.nullable(), error: z.string().nullable() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const chat = await loadGroupChat(ctx, args.roomId);
-      if (!chat) return { ok: false, groupChat: null, error: "找不到進行中的群聊" };
-      if (chat.status === "done") return { ok: false, groupChat: chat, error: "群聊已結束" };
-      if (chat.waitingMessageId) {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, chat.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, chat.waitingMessageId));
-        if (waiting) {
-          await logRelayEvent(ctx, waiting, "群聊跳過這一棒");
-          chat.skippedNames.push(waiting.authorName);
-        }
-        chat.waitingMessageId = null;
-        chat.waitingSince = null;
-        chat.progress += 1;
-      }
+      const key = groupChatKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      const chat = raw ? groupChatDto.parse(JSON.parse(raw)) : null;
+      if (!chat || !raw || !chat.waitingMessageId || chat.status === "done")
+        return { ok: false, groupChat: chat, error: "目前沒有可跳過的一棒" };
+      const waitingId = chat.waitingMessageId;
+      const [waiting] = await ctx.db<typeof schema>().select().from(schema.messages).where(eq(schema.messages.id, waitingId)).limit(1);
+      if (waiting) chat.skippedNames.push(waiting.authorName);
+      chat.waitingMessageId = null;
+      chat.waitingSince = null;
+      chat.progress++;
       chat.status = "running";
-      await saveGroupChat(ctx, args.roomId, chat);
-      await dispatchNextQueued(ctx);
+      try { await metaVersionGuard(ctx, key, raw).save(chat); }
+      catch { return { ok: false, groupChat: chat, error: "群聊狀態已變更" }; }
+      await cancelPendingRelay(ctx, waitingId, "群聊跳過這一棒");
       const result = await advanceGroupChatInternal(ctx, args.roomId);
-      return {
-        ok: result.error === null || result.error === "群聊進行中",
-        groupChat: result.groupChat ?? chat,
-        error: result.error,
-      };
+      return { ok: !result.error || result.error === "群聊進行中", groupChat: result.groupChat ?? chat, error: result.error };
     },
   }),
 
   stopGroupChat: defineAction({
-    description: "停止群聊（取消待回覆的那一棒），已完成的回合保留在紀錄裡。",
+    description: "停止群聊並保留已完成訊息。",
     request: z.object({ roomId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const chat = await loadGroupChat(ctx, args.roomId);
-      if (chat?.waitingMessageId) {
-        const [waiting] = await db
-          .select()
-          .from(schema.messages)
-          .where(eq(schema.messages.id, chat.waitingMessageId))
-          .limit(1);
-        await db
-          .delete(schema.messages)
-          .where(eq(schema.messages.id, chat.waitingMessageId));
-        if (waiting) await logRelayEvent(ctx, waiting, "群聊已停止，取消派送");
-      }
-      if (chat && chat.status !== "done") {
-        const members = await loadMembers(ctx);
-        const host = members.find((m) => m.kind === "builtin") ?? members[0];
-        await db.insert(schema.messages).values({
-          roomId: args.roomId,
-          authorKind: "system",
-          memberId: host?.id ?? null,
-          authorName: host?.name ?? "工作室",
-          authorColor: host?.color ?? "#94a0b8",
-          body: `群聊已停止（原定 ${chat.rounds} 回合，停在第 ${Math.min(chat.round, chat.rounds)} 回合）。`,
-          mode: "discuss",
-          relayStatus: null,
-        });
-      }
-      await clearGroupChatState(ctx, args.roomId);
+      const key = groupChatKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      if (!raw) return { ok: true };
+      const chat = groupChatDto.parse(JSON.parse(raw));
+      const removed = await ctx.db<typeof schema>().delete(schema.meta)
+        .where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+      if (!removed.length) return { ok: false };
+      await cancelPendingRelay(ctx, chat.waitingMessageId, "群聊已停止，取消派送");
+      notifyClients(ctx);
       await dispatchNextQueued(ctx);
       return { ok: true };
     },
@@ -3284,8 +3625,14 @@ export const Actions = {
     request: z.object({ roomId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await clearGroupChatState(ctx, args.roomId);
-      return { ok: true };
+      const key = groupChatKey(args.roomId);
+      const raw = await getMeta(ctx, key);
+      if (!raw) return { ok: true };
+      if (groupChatDto.parse(JSON.parse(raw)).status !== "done") return { ok: false };
+      const removed = await ctx.db<typeof schema>().delete(schema.meta)
+        .where(and(eq(schema.meta.key, key), eq(schema.meta.value, raw))).returning();
+      if (removed.length) notifyClients(ctx);
+      return { ok: removed.length > 0 };
     },
   }),
 

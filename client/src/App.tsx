@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+﻿import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OneScreen, SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import {
 Check,
 ChevronDown,
-Copy,
 Download,
 Eraser,
 MessageSquarePlus,
@@ -24,6 +23,8 @@ Zap,
 } from "lucide-react";
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { isGroupChatIntent, selectGroupChatParticipants } from "./group-chat-intent";
+import { applyProposalDraft, markProposalDependencies, missingProposalFields, proposalDraftContext, PLANNED_STAGES, type PlannedStageKey } from "./workflow-proposal";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -44,19 +45,19 @@ const MODES: Array<{ id: Mode; label: string; hint: string; icon: ReactNode }> =
   {
     id: "debate",
     label: "辯論",
-    hint: "打「5回合辯論」會自動跑滿 5 回合再裁判總結；只辯一輪就點座位選至少 2 位或 @全體。",
+    hint: "開啟辯論設定，填寫題目、回合數並指定正反方；每回合雙方交替發言，最後由主持總結。",
     icon: <Swords size={15} />,
   },
   {
     id: "split",
-    label: "分工",
-    hint: "先點座位選接力成員，每位只交付自己那一塊；或用一鍵流程按缺口派工。",
+    label: "接力",
+    hint: "先點座位選接力成員，每位只交付自己那一塊；或用一鍵流程由主 AI 規劃階段與派工。",
     icon: <Workflow size={15} />,
   },
   {
     id: "race",
-    label: "Race",
-    hint: "先點座位選參賽成員，同題獨立作答、互不參考，爸爸選最好的。",
+    label: "競答",
+    hint: "先選參賽成員，同題獨立作答，方便比較答案。",
     icon: <Zap size={15} />,
   },
 ];
@@ -78,6 +79,9 @@ type ComposerStore = {
   relayReplies: Record<string, string>;
   mode?: Mode;
   selected?: number[];
+  roomModes?: Record<string, Mode>;
+  roomSelections?: Record<string, number[]>;
+  roomWorkflowTasks?: Record<string, string>;
   workflowTask?: string;
   roomId?: number;
 };
@@ -112,6 +116,10 @@ function loadComposerStore(): ComposerStore {
       selected: Array.isArray(parsed.selected)
         ? parsed.selected.filter((id): id is number => typeof id === "number")
         : undefined,
+      roomModes: Object.fromEntries(Object.entries(parsed.roomModes ?? {}).filter(([, value]) => MODES.some(m => m.id === value))) as Record<string, Mode>,
+      roomSelections: Object.fromEntries(Object.entries(parsed.roomSelections ?? {}).filter(([, value]) => Array.isArray(value))
+        .map(([key, value]) => [key, value.filter(id => typeof id === "number")])),
+      roomWorkflowTasks: strings(parsed.roomWorkflowTasks),
       workflowTask: typeof parsed.workflowTask === "string" ? parsed.workflowTask : undefined,
       roomId: typeof parsed.roomId === "number" ? parsed.roomId : undefined,
     };
@@ -135,7 +143,6 @@ function updateComposerStore(mutator: (store: ComposerStore) => void): void {
 // 軟體一樣，新訊息直接出現在畫面上，不閃「工作室開門中」。開門中只在
 // 從來沒開過、沒有快照時出現一次。
 const STATE_SNAPSHOT_KEY = "ai-studio-state-snapshot-v1";
-const MOUNT_LOG_KEY = "ai-studio-mounts-v1";
 
 type StateSnapshot = { savedAt: number; roomId: number | null; data: State };
 
@@ -192,33 +199,6 @@ function saveStateSnapshot(data: State): void {
 function clearStateSnapshot(): void {
   try {
     window.localStorage.removeItem(STATE_SNAPSHOT_KEY);
-  } catch {
-    // 忽略
-  }
-}
-
-// 掛載紀錄：下次再閃爍可對照是重掛還是背景刷新（成員名單底部可看）。
-type MountEntry = { at: number; hadSnapshot: boolean };
-
-function loadMountLog(): MountEntry[] {
-  try {
-    const raw = window.localStorage.getItem(MOUNT_LOG_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (e): e is MountEntry =>
-        Boolean(e) && typeof (e as MountEntry).at === "number",
-    );
-  } catch {
-    return [];
-  }
-}
-
-function recordMount(hadSnapshot: boolean): void {
-  try {
-    const log = [...loadMountLog(), { at: Date.now(), hadSnapshot }].slice(-20);
-    window.localStorage.setItem(MOUNT_LOG_KEY, JSON.stringify(log));
   } catch {
     // 忽略
   }
@@ -405,7 +385,7 @@ function RelayCard({
       delete store.relayReplies[String(message.id)];
     });
   const submit = useMutation({
-    mutationFn: () => api.submitRelayReply({ messageId: message.id, body: reply.trim() }),
+    mutationFn: () => api.submitRelayReply({ messageId: message.id, attempt: message.relayAttempts, body: reply.trim() }),
     onSuccess: () => {
       setReply("");
       clearStoredReply();
@@ -445,171 +425,45 @@ function RelayCard({
     (relayState === "dispatched" && elapsedSec >= 90) ||
     (relayState === "sent" && elapsedSec >= 240);
   const retryExhausted = message.relayAttempts >= 2;
-  const statusText =
-    relayState === "queued"
-      ? "排隊中（尚未送出）"
-      : relayState === "failed"
-        ? `中轉失敗${message.relayDetail ? `：${message.relayDetail}` : "（原因未明）"}`
-        : relayState === "sent"
-          ? `已確認送到 ${message.authorName}，等回覆（已等約 ${elapsedSec} 秒）`
-          : overdue
-            ? `已派工約 ${elapsedSec} 秒，尚未確認送到 ${message.authorName}（超過 150 秒會自動標失敗）`
-            : `已派工，尚未確認送到 ${message.authorName}（已等約 ${elapsedSec} 秒）`;
+  const statusText = relayState === "queued" ? "等待前一棒"
+    : relayState === "failed" ? (message.relayDetail || "原因未明")
+    : relayState === "sent" ? "已送達，等待回覆"
+    : overdue ? "尚未確認送達，請查看派送紀錄"
+    : "正在派送，等待送達確認";
 
   return (
-    <div
-      className="rounded-2xl border-2 border-dashed bg-[var(--surface)] p-3"
-      style={{ borderColor: message.authorColor }}
-    >
+    <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2.5"
+      style={{ borderLeft: `3px solid ${message.authorColor}` }}>
       <div className="flex items-center gap-2">
-        <Avatar text={member?.avatar ?? message.authorName.slice(0, 1)} color={message.authorColor} size={30} />
+        <Avatar text={member?.avatar ?? message.authorName.slice(0, 1)} color={message.authorColor} size={28} />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-bold">
-            {relayState === "queued"
-              ? `排隊中 · 等前一位網頁中轉完成再送 ${message.authorName}`
-              : relayState === "failed"
-                ? `中轉失敗 · ${message.authorName} 未回覆`
-                : relayState === "sent"
-                  ? `已送到 ${message.authorName} · 等回覆`
-                  : apiDirect
-                    ? `API 直連派工中 · 尚未確認送出`
-                    : `小米中轉派工中 · 尚未確認送到 ${message.authorName}`}
-            <span
-              className={`ml-2 rounded-full px-2 py-0.5 text-xs font-medium ${
-                relayState === "failed"
-                  ? "bg-red-500/15 text-red-600 dark:text-red-400"
-                  : relayState === "queued"
-                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-400"
-                    : apiDirect
-                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                      : "bg-sky-500/15 text-sky-700 dark:text-sky-400"
-              }`}
-            >
-              {relayState === "queued"
-                ? "排隊中"
-                : relayState === "failed"
-                  ? "失敗"
-                  : relayState === "sent"
-                    ? "已送達"
-                    : apiDirect
-                      ? "直連派工中"
-                      : "派工中"}
-            </span>
-            {message.relayParallel && relayState !== "queued" && (
-              <span className="ml-1.5 rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                不用排隊 · 同時送出
-              </span>
-            )}
-            {freshChat && (
-              <span className="ml-1.5 rounded-full bg-violet-500/15 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-300">
-                清空後首送 · 開新聊天
-              </span>
-            )}
-          </p>
-          <p className="truncate text-xs text-[var(--dim)]">
-            {member?.accessNote ?? "外部席位"} · 派送 #{message.id} · 重送 {message.relayAttempts}/2
-          </p>
-          <p className={`text-xs font-bold ${relayState === "failed" ? "text-red-600 dark:text-red-400" : overdue ? "text-amber-700 dark:text-amber-400" : "text-[var(--dim)]"}`}>
-            狀態：{statusText}
-          </p>
+          <p className="text-sm font-bold">{message.authorName} · {relayState === "failed" ? "派送失敗" : relayState === "queued" ? "排隊中" : "等待回覆"}</p>
+          <p className={`text-xs ${relayState === "failed" ? "text-red-600 dark:text-red-400" : "text-[var(--dim)]"}`}>{statusText}</p>
         </div>
-      </div>
-      <p className="mt-1.5 text-[13px] leading-snug text-[var(--dim)]">
-        {freshChat &&
-          (apiDirect
-            ? `清空後第一次直連：小米會以全新對話呼叫 ${message.authorName}，不帶清空前的歷史。`
-            : `清空後第一次中轉：小米會先在 ${message.authorName} 那邊開新聊天，再送提示詞，不接舊對話串。`)}
-        {relayState === "queued"
-          ? `${message.relayDetail || "小米判斷這輪需要依序，等前一位回覆到了再送。"}爸爸不用做任何事，輪到會自動送出。`
-          : relayState === "failed"
-            ? retryExhausted
-              ? `已重送 2 次達上限，先停手：請爸爸確認 ${message.authorName} 登入/驗證狀態，或取消/跳過這一棒。失敗原因如上，不會無聲懸著。`
-              : `這棒確定沒完成，原因如上。可以按「${apiDirect ? "重新直連" : "重新中轉"}」再送一次（上限 2 次）；已重送不等於已修復，要等實際回覆。`
-            : relayState === "sent"
-              ? apiDirect
-                ? `API 請求已送出，正在等 ${message.authorName} 回覆，會自動出現在這裡，不用複製貼上。`
-                : `小米已親眼確認提示詞送到 ${message.authorName} 面前，正在等他回覆，會自動出現在這裡，爸爸不用複製貼上。`
-              : apiDirect
-                ? `已派小米用 API key 直連 ${message.authorName}，尚未收到送出確認；確認後這裡會改成「已送達」。`
-                : `已派小米去雲端瀏覽器送提示詞給 ${message.authorName}，尚未收到送達確認——在確認前不算送到。小米確認後這裡會改成「已送達」，爸爸不用複製貼上。`}
-      </p>
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {!apiDirect && (
-        <button
-          type="button"
-          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-bold"
-          onClick={() => setShowManual((v) => !v)}
-        >
-          {showManual ? "收起手動備援" : "手動備援"}
-        </button>
+        {(relayState === "failed" || overdue) && !retryExhausted && (
+          <button type="button" disabled={retry.isPending} onClick={() => retry.mutate()}
+            className="rounded-full bg-[var(--surface-2)] px-3 text-xs font-bold">重試</button>
         )}
-        {!apiDirect && showManual && (
-        <button
-          type="button"
-          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-bold"
-          style={{ backgroundColor: message.authorColor, color: textOn(message.authorColor) }}
-          onClick={async () => {
-            const ok = await copyText(message.body);
-            setCopied(ok);
-            if (!ok) {
-              setShowPrompt(true);
-              onNotice("自動複製失敗，已展開提示詞，請長按選取複製。");
-            }
-          }}
-        >
-          {copied ? <Check size={15} /> : <Copy size={15} />}
-          {copied ? "已複製提示詞" : "手動備援：複製提示詞"}
-        </button>
-        )}
-        <button
-          type="button"
-          className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-bold disabled:opacity-40"
-          disabled={
-            retry.isPending ||
-            retryExhausted ||
-            relayState === "queued" ||
-            ((relayState === "dispatched" || relayState === "sent") && !overdue)
-          }
-          onClick={() => retry.mutate()}
-        >
-          {retryExhausted
-            ? "重送已達上限（2 次）"
-            : relayState === "queued"
-              ? "排隊中，自動送出"
-              : relayState === "sent" && !overdue
-                ? "等回覆中"
-                : relayState === "dispatched" && !overdue
-                  ? "等送達確認中"
-                  : apiDirect
-                    ? "重新直連"
-                    : "重新中轉"}
-        </button>
-        <button
-          type="button"
-          className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-medium"
-          onClick={() => setShowPrompt((v) => !v)}
-        >
-          {showPrompt ? "收起提示詞" : "看提示詞"}
-        </button>
-        <button
-          type="button"
-          className="rounded-full px-2.5 py-1.5 text-[13px] text-[var(--dim)]"
-          disabled={cancel.isPending}
-          onClick={() => cancel.mutate()}
-        >
-          取消
-        </button>
       </div>
-      {events.length > 0 && (
-        <ul aria-label={`${message.authorName} 派送紀錄`} className="mt-2 space-y-0.5 text-xs text-[var(--dim)]">
-          {events.map((e) => (
-            <li key={e.id}>
-              {new Date(e.createdAt).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}
-              {" · "}{e.event}{e.detail ? `（${e.detail}）` : ""}
-            </li>
-          ))}
-        </ul>
-      )}
+      <details className="mt-1 text-xs text-[var(--dim)]" open={showManual || showPrompt ? true : undefined}>
+        <summary className="cursor-pointer">派送選項與紀錄</summary>
+        <p className="my-1">{apiDirect ? "API 直連" : "網頁中轉"} · 重送 {message.relayAttempts}/2{freshChat ? " · 新聊天" : ""}</p>
+        <div className="flex flex-wrap gap-1.5">
+          {!apiDirect && <button type="button" className="rounded-full bg-[var(--surface-2)] px-3 text-xs font-bold"
+            onClick={() => setShowManual(v => !v)}>{showManual ? "收起手動備援" : "手動備援"}</button>}
+          <button type="button" className="rounded-full bg-[var(--surface-2)] px-3 text-xs"
+            onClick={() => setShowPrompt(v => !v)}>{showPrompt ? "收起提示詞" : "看提示詞"}</button>
+          <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate()}
+            className="rounded-full px-3 text-xs">取消派送</button>
+        </div>
+        {events.length > 0 && <ul aria-label={`${message.authorName} 派送紀錄`} className="mt-2 space-y-0.5">
+          {events.map(e => <li key={e.id}>{new Date(e.createdAt).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false })} · {e.event}{e.detail ? `（${e.detail}）` : ""}</li>)}
+        </ul>}
+      </details>
+      {!apiDirect && showManual && <button type="button" className="mt-2 rounded-full bg-[var(--surface-2)] px-3 text-xs font-bold"
+        onClick={async () => { const ok = await copyText(message.body); setCopied(ok); if (!ok) { setShowPrompt(true); onNotice("複製失敗，已展開提示詞供手動選取。"); } }}>
+        {copied ? "已複製提示詞" : "複製提示詞"}
+      </button>}
       {showPrompt && (
         <textarea
           readOnly
@@ -677,9 +531,9 @@ function Sheet({
   children: ReactNode;
 }) {
   return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/55 sm:items-center" role="dialog" aria-label={title}>
-      <div className="max-h-[92dvh] w-full max-w-xl overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-4 pb-safe sm:rounded-3xl">
-        <div className="mb-3 flex items-center justify-between">
+    <div className="sheet-overlay" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="sheet-panel w-full max-w-xl rounded-3xl bg-[var(--surface)] p-4">
+        <div className="sticky top-0 z-10 -mx-4 -mt-4 mb-3 flex items-center justify-between bg-[var(--surface)] px-4 py-2">
           <h2 className="text-lg font-black">{title}</h2>
           <button type="button" aria-label="關閉" className="rounded-full bg-[var(--surface-2)] p-2" onClick={onClose}>
             <X size={18} />
@@ -705,6 +559,14 @@ type MemberDraft = {
   color: string;
   enabled: boolean;
 };
+type ApiProvider = NonNullable<Member["apiProvider"]>;
+const providerLabels: Record<ApiProvider, string> = {
+  openai: "OpenAI / GPT", anthropic: "Anthropic / Claude", gemini: "Google / Gemini", groq: "Groq",
+};
+function inferProvider(name: string): ApiProvider {
+  const n = name.trim().toLowerCase();
+  return n === "claude" ? "anthropic" : n === "gemini" ? "gemini" : n === "groq" ? "groq" : "openai";
+}
 
 function MemberPanel({
   members,
@@ -719,6 +581,41 @@ function MemberPanel({
 }) {
   const [draft, setDraft] = useState<MemberDraft | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [provider, setProvider] = useState<ApiProvider | null>(null);
+  const [model, setModel] = useState("");
+  const [clearKey, setClearKey] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const apiKeyRef = useRef<HTMLInputElement>(null);
+  const openDraft = (next: MemberDraft, member?: Member) => {
+    setProvider(member?.apiProvider ?? null);
+    setModel(member?.apiModel ?? "");
+    setClearKey(member?.apiKeyDisabled ?? false);
+    setConfirmDelete(false);
+    setDraft(next);
+  };
+  const closeDraft = () => {
+    if (apiKeyRef.current) apiKeyRef.current.value = "";
+    setDraft(null);
+  };
+  const saveDraft = async () => {
+    if (!draft || savingDraft) return;
+    setSavingDraft(true);
+    try {
+      const key = apiKeyRef.current?.value.trim();
+      await api.saveMember({
+        ...draft,
+        ...(draft.channel === "api" ? {
+          apiConfig: { provider: provider ?? inferProvider(draft.name), model: model.trim(), ...(key ? { key } : {}), clearKey },
+        } : {}),
+      });
+      closeDraft();
+      onChanged();
+    } catch {
+      onNotice("儲存成員失敗，請確認模型名稱與欄位。");
+    } finally {
+      setSavingDraft(false);
+    }
+  };
   const save = useMutation({
     mutationFn: (d: MemberDraft) => api.saveMember(d),
     onSuccess: () => {
@@ -745,9 +642,10 @@ function MemberPanel({
     });
 
   if (draft) {
+    const savedMember = draft.id ? members.find(m => m.id === draft.id) : undefined;
     const set = (patch: Partial<MemberDraft>) => setDraft({ ...draft, ...patch });
     return (
-      <Sheet title={draft.id ? `編輯成員 · ${draft.name}` : "新增成員"} onClose={() => setDraft(null)}>
+      <Sheet title={draft.id ? `編輯成員 · ${draft.name}` : "新增成員"} onClose={closeDraft}>
         <div className="space-y-3">
           <div className="flex items-center gap-3">
             <Avatar text={draft.avatar || "?"} color={draft.color} size={48} />
@@ -775,7 +673,7 @@ function MemberPanel({
               <input {...FIELDS.saveMember.avatar} value={draft.avatar} onChange={(e) => set({ avatar: e.target.value })}
                 className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" placeholder="Ge" />
             </label>
-            <label className="block text-sm font-medium">
+            <label className="col-span-2 block min-w-0 text-sm font-medium min-[640px]:col-span-1">
               角色
               <input {...FIELDS.saveMember.role} value={draft.role} onChange={(e) => set({ role: e.target.value })}
                 list="role-suggestions"
@@ -786,7 +684,7 @@ function MemberPanel({
                 ))}
               </datalist>
             </label>
-            <div className="text-sm font-medium">
+            <div className="col-span-2 min-w-0 text-sm font-medium min-[640px]:col-span-1">
               接入方式
               <div className="mt-1 grid grid-cols-3 gap-1 rounded-xl bg-[var(--surface-2)] p-1">
                 {([
@@ -803,6 +701,9 @@ function MemberPanel({
                       set({
                         channel,
                         kind: channel === "builtin" ? "builtin" : "external",
+                        costNote: ["免費版網頁 · 小米中轉", "依供應商方案計費", "內建額度 · 零中轉成本"].includes(draft.costNote)
+                          ? channel === "api" ? "依供應商方案計費" : channel === "builtin" ? "內建額度 · 零中轉成本" : "免費版網頁 · 小米中轉"
+                          : draft.costNote,
                         accessNote:
                           channel === "builtin"
                             ? "內建扮演 · Muse 推理（非該品牌本人）"
@@ -820,11 +721,49 @@ function MemberPanel({
           </div>
           <p className="text-xs leading-relaxed text-[var(--dim)]">
             {draft.channel === "api"
-              ? "API 直連：被點名時小米以爸爸提供的 key 直接呼叫 API，自動回覆。狀態燈依上次實際呼叫結果顯示，key 失效會紅燈寫明，不會假裝正常。"
+              ? "填入供應商、模型名稱與 API 金鑰。"
               : draft.channel === "web"
-                ? "網頁中轉：被點名時小米開雲端瀏覽器的網頁版主動中轉，不用爸爸複製貼上。狀態燈依上次實際中轉結果顯示；沒驗證過就標未驗證，不宣稱已登入。"
+                ? "網頁中轉：被點名時小米開雲端瀏覽器的網頁版主動中轉，不用手動複製貼上。狀態燈依上次實際中轉結果顯示；沒驗證過就標未驗證，不宣稱已登入。"
                 : "內建扮演：由 Muse 推理依人設發言，會誠實標示不是該品牌本人。"}
           </p>
+          {draft.channel === "api" && (
+            <div className="space-y-3 rounded-2xl border border-[var(--border)] p-3">
+              <label className="block text-sm font-medium">
+                API 供應商
+                <select value={provider ?? inferProvider(draft.name)} onChange={(e) => {
+                  setProvider(e.target.value as ApiProvider); setModel(""); setClearKey(false);
+                  if (apiKeyRef.current) apiKeyRef.current.value = "";
+                }} className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                  {Object.entries(providerLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+              <label className="block text-sm font-medium">
+                模型名稱
+                <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="輸入供應商提供的模型 ID"
+                  className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
+              </label>
+              <label className="block text-sm font-medium">
+                API 金鑰（Key）
+                <input ref={apiKeyRef} type="password" autoComplete="new-password" spellCheck={false}
+                  onChange={() => { if (clearKey) setClearKey(false); }}
+                  placeholder={clearKey ? "目前停用；貼上 Key 會啟用" : savedMember?.apiKeyDisabled ? "將恢復環境變數 Key；留空沿用" : savedMember?.apiKeyConfigured ? "目前可用；留空沿用" : "貼上 API Key"}
+                  className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
+              </label>
+              {savedMember && (savedMember.apiKeyConfigured || savedMember.apiKeyDisabled) && (
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={clearKey} onChange={e => {
+                    setClearKey(e.target.checked);
+                    if (e.target.checked && apiKeyRef.current) apiKeyRef.current.value = "";
+                  }} /> {clearKey ? "金鑰已停用；取消勾選可恢復環境變數" : "停用此成員的金鑰"}
+                </label>
+              )}
+              <p className="text-xs text-[var(--dim)]">
+                {document.querySelector('meta[name="studio-preview"]')
+                  ? "本機預覽僅模擬 API，請使用假金鑰。"
+                  : <>表單輸入的金鑰只存於目前伺服器程序記憶體，不會寫入資料庫；程序重啟或改用其他程序後可能需要重新輸入。要持續使用，請在伺服器設定所選供應商對應的 <code>{(provider ?? inferProvider(draft.name)).toUpperCase()}_API_KEY</code> 環境變數。</>}
+              </p>
+            </div>
+          )}
           <label className="block text-sm font-medium">
             接入說明（顯示在成員卡上）
             <input {...FIELDS.saveMember.accessNote} value={draft.accessNote} onChange={(e) => set({ accessNote: e.target.value })}
@@ -852,12 +791,12 @@ function MemberPanel({
             <input type="checkbox" checked={draft.enabled} onChange={(e) => set({ enabled: e.target.checked })} className="h-5 w-5" />
             加入聊天室（顯示在座位列）
           </label>
-          <div className="flex flex-wrap gap-2 pt-1">
+          <div className="sticky bottom-0 z-10 flex flex-wrap gap-2 bg-[var(--surface)] py-2">
             <button
               type="button"
-              disabled={save.isPending || !draft.name.trim() || !draft.avatar.trim() || !draft.role.trim()}
+              disabled={savingDraft || !draft.name.trim() || !draft.avatar.trim() || !draft.role.trim()}
               className="rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--on-accent)] disabled:opacity-40"
-              onClick={() => save.mutate(draft)}
+              onClick={() => void saveDraft()}
             >
               儲存成員
             </button>
@@ -882,18 +821,7 @@ function MemberPanel({
 
   return (
     <Sheet title="成員名單" onClose={onClose}>
-      <p className="mb-3 text-sm leading-relaxed text-[var(--dim)]">
-        {(() => {
-          const names = (ch: Channel) =>
-            members.filter((m) => channelOf(m) === ch).map((m) => m.name).join("、");
-          const parts = [
-            names("builtin") ? `${names("builtin")} 已接入直接發言` : "",
-            names("api") ? `${names("api")} 為 API 直連` : "",
-            names("web") ? `${names("web")} 為網頁中轉（小米主動中轉，爸爸不用複製貼上）` : "",
-          ].filter(Boolean);
-          return `${parts.join("；")}。狀態燈只依上次實際回覆或失敗紀錄，沒有紀錄標未驗證，不宣稱已登入。`;
-        })()}
-      </p>
+      <p className="mb-3 text-sm text-[var(--dim)]">編輯成員可設定接入方式與 API 金鑰。狀態依最近實際回覆顯示。</p>
       <ul className="space-y-2">
         {members.map((m) => {
           const status = statusOf(m);
@@ -928,36 +856,22 @@ function MemberPanel({
                 {m.enabled ? "退出" : "加入"}
               </button>
               <button type="button" aria-label={`編輯 ${m.name}`} className="shrink-0 rounded-full bg-[var(--surface)] p-2.5"
-                onClick={() => setDraft({ ...m, channel: channelOf(m) })}>
+                onClick={() => openDraft({ ...m, channel: channelOf(m) }, m)}>
                 <Pencil size={15} />
               </button>
             </li>
           );
         })}
       </ul>
-      <p className="mt-4 text-xs leading-relaxed text-[var(--dim)]">
-        協作規則（辯論結論）：預設小米直接回答；有缺口、風險高或爸爸點名，才按缺口邀一位補位、只交付他那一塊；逾時不阻塞，未完成的只標「未驗證」；最後小米只交一份最終版。
-      </p>
-      {(() => {
-        const mounts = loadMountLog();
-        const last = mounts[mounts.length - 1];
-        if (!last) return null;
-        const time = new Date(last.at).toLocaleTimeString("zh-TW", {
-          hour: "2-digit", minute: "2-digit", hour12: false,
-        });
-        return (
-          <p className="mt-1.5 text-xs text-[var(--dim)]">
-            畫面紀錄：最近開啟 {mounts.length} 次，上次 {time}
-            {last.hadSnapshot ? "（用本機快照直接顯示，沒閃開門中）" : "（第一次開啟）"}
-            ；新訊息背景即時更新，不重載整頁。
-          </p>
-        );
-      })()}
+      <details className="mt-3 text-xs text-[var(--dim)]">
+        <summary className="cursor-pointer">協作規則</summary>
+        <p className="mt-1 leading-relaxed">預設由小米回答；需要補位、審查或你點名時才邀請其他成員。未完成項目標示未驗證。</p>
+      </details>
       <button
         type="button"
         className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 font-bold text-[var(--on-accent)]"
         onClick={() =>
-          setDraft({
+          openDraft({
             name: "", avatar: "", role: "自由", persona: "", kind: "external", channel: "web",
             accessNote: "網頁中轉 · 小米主動中轉",
             strengths: "", costNote: "免費版網頁 · 小米中轉",
@@ -1101,7 +1015,17 @@ function RoomPanel({
 }
 
 type Workflow = NonNullable<Room["workflow"]>;
-type Stage = Workflow["stages"][number];
+type Stage = Workflow["stages"][number] & {
+  uiId: number; draftNeeded?: boolean; manualInstruction?: boolean; manualReview?: boolean;
+  manualDeliverable?: boolean; manualReason?: boolean;
+};
+type ProposalWorkflow = Omit<Workflow, "stages"> & { stages: Stage[] };
+const STAGE_LABELS: Record<PlannedStageKey, string> = {
+  analyze: "需求分析", research: "資料查證", plan: "規劃", execute: "執行",
+  review: "審查", improve: "修改", retro: "整合交付",
+};
+const isPlannedStage = (stage: Stage): stage is Stage & { key: PlannedStageKey } =>
+  (PLANNED_STAGES as readonly string[]).includes(stage.key);
 
 function WorkflowBar({
   workflow,
@@ -1113,6 +1037,7 @@ function WorkflowBar({
   onStop,
   onClear,
   onExport,
+  onShowOutput,
 }: {
   workflow: Workflow;
   members: Member[];
@@ -1123,6 +1048,7 @@ function WorkflowBar({
   onStop: () => void;
   onClear: () => void;
   onExport: () => void;
+  onShowOutput: () => void;
 }) {
   const [openStage, setOpenStage] = useState<number | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -1131,11 +1057,12 @@ function WorkflowBar({
     ? Math.max(0, Math.floor((Date.now() - new Date(current.waitingSince).getTime()) / 60000))
     : null;
   const stuck = workflow.status === "waiting" && waitingMins !== null && waitingMins >= 3;
-  const doneCount = workflow.stages.filter((s) => s.status === "done").length;
+  const partial = workflow.stages.some(s => Boolean(s.skipped));
+  const doneCount = workflow.stages.filter((s) => s.status === "done" && !s.skipped).length;
   const needsAttention = stuck || (workflow.status === "running" && !busy);
   const statusLabel =
     workflow.status === "done"
-      ? "已完成"
+      ? partial ? "部分完成 · 有未驗證階段" : "已完成"
       : workflow.status === "stopped"
         ? "已中止"
         : current
@@ -1144,12 +1071,13 @@ function WorkflowBar({
   return (
     <section aria-label="協作流程" className="border-b border-[var(--border)] bg-[var(--surface)] px-3">
       {/* 收合時只佔一條薄列，不擠壓聊天區；詳情與操作都在抽屜裡 */}
+      <div className="flex items-center gap-2">
       <button
         type="button"
         aria-expanded={expanded}
         aria-label={expanded ? "收合協作流程" : "展開協作流程詳情"}
         onClick={() => setExpanded(!expanded)}
-        className="flex min-h-9 w-full items-center gap-2 py-1 text-left text-[13px]"
+        className="flex min-h-9 min-w-0 flex-1 items-center gap-2 py-1 text-left text-[13px]"
       >
         <span className="inline-flex shrink-0 items-center gap-1 font-black">
           <Workflow size={14} /> 流程 {doneCount}/{workflow.stages.length}
@@ -1159,8 +1087,8 @@ function WorkflowBar({
           {statusLabel}{needsAttention ? " · 點開處理" : ""}
         </span>
         <span aria-hidden className="hidden shrink-0 items-center gap-1 min-[430px]:flex">
-          {workflow.stages.map((stage) => (
-            <span key={stage.key} className={`h-1.5 w-1.5 rounded-full ${
+          {workflow.stages.map((stage, i) => (
+            <span key={stage.key + "-" + i} className={`h-1.5 w-1.5 rounded-full ${
               stage.status === "done" ? "bg-emerald-500"
               : stage.status === "waiting" ? "bg-amber-500"
               : stage.status === "running" ? "bg-[var(--accent)]"
@@ -1170,6 +1098,9 @@ function WorkflowBar({
         </span>
         <ChevronDown size={15} aria-hidden className={`shrink-0 text-[var(--dim)] transition-transform ${expanded ? "rotate-180" : ""}`} />
       </button>
+      {workflow.status === "done" && workflow.stages.some(st => st.outputIds?.length) &&
+        <button type="button" onClick={onShowOutput} className="shrink-0 rounded-full bg-[var(--surface-2)] px-2.5 text-xs font-bold">查看成果</button>}
+      </div>
       {expanded && (
       <Sheet title="協作流程" onClose={() => setExpanded(false)}>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -1184,7 +1115,7 @@ function WorkflowBar({
                   ? "bg-amber-500/20 text-amber-700 dark:text-amber-400"
                   : "bg-[var(--surface-2)] text-[var(--dim)]";
           return (
-            <span key={stage.key} className="inline-flex items-center gap-1.5">
+            <span key={stage.key + "-" + i} className="inline-flex items-center gap-1.5">
               {i > 0 && <span aria-hidden className="text-[var(--dim)]">→</span>}
               <button
                 type="button"
@@ -1257,7 +1188,7 @@ function WorkflowBar({
           </button>
         )}
         {workflow.status !== "done" && (
-          <button type="button" disabled={busy} onClick={onStop}
+          <button type="button" onClick={onStop}
             className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-medium disabled:opacity-40">
             中止流程
           </button>
@@ -1359,7 +1290,7 @@ function DebateBar({
               </button>
             )}
             {debate.status !== "done" && (
-              <button type="button" disabled={busy} onClick={onStop}
+              <button type="button" onClick={onStop}
                 className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-medium disabled:opacity-40">
                 停止辯論
               </button>
@@ -1427,7 +1358,7 @@ function GroupChatBar({
       </button>
       {expanded && (
         <Sheet title="群聊" onClose={() => setExpanded(false)}>
-          <p className="text-sm"><span className="font-bold">爸爸說：</span>{chat.topic}</p>
+          <p className="text-sm"><span className="font-bold">群聊題目：</span>{chat.topic}</p>
           <p className="mt-1 text-sm text-[var(--dim)]">
             參與者依序接話：{chat.memberNames.join(" → ")}，共 {chat.rounds} 回合
             {chat.skippedNames.length > 0 ? `；未參與（中轉失敗或跳過）：${[...new Set(chat.skippedNames)].join("、")}` : ""}
@@ -1459,7 +1390,7 @@ function GroupChatBar({
               </button>
             )}
             {chat.status !== "done" && (
-              <button type="button" disabled={busy} onClick={onStop}
+              <button type="button" onClick={onStop}
                 className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-[13px] font-medium disabled:opacity-40">
                 停止群聊
               </button>
@@ -1491,13 +1422,26 @@ export function App() {
   const [notice, setNotice] = useState("");
   const [panel, setPanel] = useState<"none" | "members" | "rooms">("none");
   const [workflowTaskOpen, setWorkflowTaskOpen] = useState(false);
+  const [planningRoom, setPlanningRoom] = useState<number | null>(null);
+  const planningRequest = useRef<{ id: number; roomId: number } | null>(null);
+  const planningCounter = useRef(0);
+  const [workflowProposal, setWorkflowProposal] = useState<{ roomId: number; workflow: ProposalWorkflow } | null>(null);
+  const proposalStageId = useRef(0);
+  const [workflowDraftNotice, setWorkflowDraftNotice] = useState("");
+  const [debateSetupOpen, setDebateSetupOpen] = useState(false);
+  const [debateTopic, setDebateTopic] = useState("");
+  const [debateRounds, setDebateRounds] = useState(3);
+  const [debateSides, setDebateSides] = useState<Record<number, "正方" | "反方" | "">>({});
+  const [debateSetupError, setDebateSetupError] = useState("");
+  const [debateFromComposer, setDebateFromComposer] = useState(false);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [workflowTask, setWorkflowTask] = useState(initialStore.workflowTask ?? "");
   const [workflowTaskError, setWorkflowTaskError] = useState("");
   const [typing, setTyping] = useState<Member[]>([]);
   const [busy, setBusy] = useState(false);
-  const selectionInit = useRef(false);
+  const preferencesRoom = useRef<number | null>(null);
+  const [preferencesReady, setPreferencesReady] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const draftRef = useRef(draft);
@@ -1519,11 +1463,11 @@ export function App() {
   const state = useQuery({
     queryKey: ["state", roomId ?? 0],
     queryFn: () => api.getState(roomId ? { roomId } : {}),
-    initialData: snapshotData,
+    initialData: !roomId || snapshotData?.activeRoom?.id === roomId ? snapshotData : undefined,
     // 快照視為已過期：一掛載就背景刷新，新訊息即時補上，畫面不空白。
     initialDataUpdatedAt: 0,
-    // 背景刷新/切房間時保留上一份畫面：不跳「開門中」、輸入框不卸載，
-    // 打到一半的字與注音組字都不被打斷。
+    refetchOnMount: "always",
+    // 背景刷新保留畫面；切換房間時等待目標資料，避免對舊房間操作。
     placeholderData: keepPreviousData,
     refetchInterval: (query) => {
       const d = query.state.data;
@@ -1536,15 +1480,53 @@ export function App() {
         d.debate?.status === "waiting" || d.debate?.status === "running";
       const groupChatActive =
         d.groupChat?.status === "waiting" || d.groupChat?.status === "running";
-      // 即時顯示靠伺服器刷新通知；這裡是通知漏接時的備援，3 秒補抓一次。
-      return relayPending || wfActive || debateActive || groupChatActive ? 3000 : false;
+      // 即時顯示靠伺服器刷新通知；這裡是通知漏接時的備援，8 秒補抓一次。
+      const sequenceActive = d.sequence?.status === "waiting" || d.sequence?.status === "running";
+      return relayPending || wfActive || debateActive || groupChatActive || sequenceActive ? 8000 : false;
     },
   });
   const data = state.data;
   const members = useMemo(() => data?.members ?? [], [data]);
   const joined = members.filter((m) => m.enabled);
   const activeRoom = data?.activeRoom ?? null;
+  // A removed room can fall back to the first room on the server.
+  useEffect(() => {
+    if (roomId && activeRoom && state.isSuccess && !state.isPlaceholderData &&
+        !state.isFetching && activeRoom.id !== roomId) setRoomId(activeRoom.id);
+  }, [roomId, activeRoom?.id, state.isSuccess, state.isPlaceholderData, state.isFetching]);
   const messages = data?.messages ?? [];
+  const [historyBefore, setHistoryBefore] = useState<number | null>(null);
+  const historyScroll = useRef<{ height: number; top: number } | null>(null);
+  const history = useInfiniteQuery({
+    queryKey: ["roomHistory", activeRoom?.id, historyBefore],
+    enabled: Boolean(activeRoom && historyBefore),
+    initialPageParam: historyBefore ?? 0,
+    queryFn: ({ pageParam }) => api.loadMessagesBefore({ roomId: activeRoom!.id, before: pageParam }),
+    getNextPageParam: page => page.next ?? undefined,
+  });
+  const displayMessages = useMemo(() => {
+    const older = [...(history.data?.pages ?? [])].reverse().flatMap(page => page.messages);
+    const unique = new Map([...older, ...messages].map(m => [m.id, m]));
+    return [...unique.values()].sort((a, b) => a.id - b.id);
+  }, [history.data, messages]);
+  const rememberScroll = () => {
+    const el = scrollRef.current?.parentElement;
+    if (el) historyScroll.current = { height: el.scrollHeight, top: el.scrollTop };
+    stickToBottomRef.current = false;
+  };
+  useLayoutEffect(() => {
+    const el = scrollRef.current?.parentElement;
+    const saved = historyScroll.current;
+    if (el && saved && history.data) {
+      el.scrollTop = saved.top + el.scrollHeight - saved.height;
+      historyScroll.current = null;
+    }
+  }, [history.data]);
+  useEffect(() => {
+    setHistoryBefore(null);
+    historyScroll.current = null;
+  }, [activeRoom?.id]);
+
 
   // 刷新合併：連續動作（每一棒、每個狀態）不再各刷一次，120ms 內的
   // 刷新請求併成一次。伺服器通知本身已即時，這裡只是備援，不狂刷畫面。
@@ -1566,16 +1548,6 @@ export function App() {
     return promise;
   };
 
-  // 每次成功載入就更新本機快照；掛載只記一次，供日後對照閃爍原因。
-  const mountRecordedRef = useRef(false);
-  useEffect(() => {
-    if (!mountRecordedRef.current) {
-      mountRecordedRef.current = true;
-      recordMount(Boolean(snapshotData));
-    }
-    // 只在掛載時記一次
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   useEffect(() => {
     if (data && !state.isPlaceholderData) saveStateSnapshot(data);
   }, [data, state.isPlaceholderData]);
@@ -1606,22 +1578,23 @@ export function App() {
     }
   };
 
-  // 模式/座位/一鍵流程任務也即改即存，重載後回到原樣。
+  // 模式與座位依房間保存；還原完成後才寫回，避免切房間時覆蓋另一房的設定。
   useEffect(() => {
-    updateComposerStore((store) => {
-      store.mode = mode;
+    const id = activeRoom?.id;
+    if (!id || preferencesReady !== id) return;
+    updateComposerStore(store => {
+      store.roomModes = { ...store.roomModes, [id]: mode };
+      store.roomSelections = { ...store.roomSelections, [id]: selected };
+      store.roomWorkflowTasks = { ...store.roomWorkflowTasks, [id]: workflowTask };
     });
-  }, [mode]);
+  }, [activeRoom?.id, preferencesReady, mode, selected, workflowTask]);
+
   useEffect(() => {
-    updateComposerStore((store) => {
-      store.selected = selected;
-    });
-  }, [selected]);
-  useEffect(() => {
-    updateComposerStore((store) => {
-      store.workflowTask = workflowTask;
-    });
-  }, [workflowTask]);
+    if (planningRequest.current && planningRequest.current.roomId !== activeRoom?.id) {
+      planningRequest.current = null;
+      setPlanningRoom(null);
+    }
+  }, [activeRoom?.id]);
 
   // 房間確定後換上該房間的草稿；切房間時舊房間草稿已即打即存，不會被蓋掉。
   useEffect(() => {
@@ -1693,24 +1666,27 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!selectionInit.current && members.length > 0) {
-      selectionInit.current = true;
-      // 重載還原的座位還有效就保留，不重置成只有小米。
-      const restored = selected.filter((id) =>
-        members.some((m) => m.id === id && m.enabled),
-      );
-      if (restored.length > 0) {
-        if (restored.length !== selected.length) setSelected(restored);
-        return;
-      }
-      const h =
-        members.find((m) => m.enabled && m.kind === "builtin") ??
-        members.find((m) => m.enabled);
-      setSelected(h ? [h.id] : []);
+    const id = activeRoom?.id;
+    if (!id || !members.length) return;
+    const valid = (ids: number[]) => ids.filter(memberId => members.some(m => m.id === memberId && m.enabled));
+    const h = members.find(m => m.enabled && m.kind === "builtin") ?? members.find(m => m.enabled);
+    if (preferencesRoom.current === id) {
+      setSelected(prev => {
+        const next = valid(prev);
+        return next.length === prev.length ? prev : next.length ? next : h ? [h.id] : [];
+      });
+      return;
     }
-    // 只在成員首次載入時決定預設座位
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [members]);
+    preferencesRoom.current = id;
+    const store = loadComposerStore();
+    const legacy = initialStore.roomId === id;
+    const saved = store.roomSelections?.[id] ?? (legacy ? initialStore.selected : undefined);
+    const restored = valid(saved ?? []);
+    setMode(store.roomModes?.[id] ?? (legacy ? initialStore.mode : undefined) ?? "discuss");
+    setWorkflowTask(store.roomWorkflowTasks?.[id] ?? (legacy ? initialStore.workflowTask : undefined) ?? "");
+    setSelected(restored.length ? restored : h ? [h.id] : []);
+    setPreferencesReady(id);
+  }, [activeRoom?.id, members, initialStore]);
 
   const resizeComposer = () => {
     const el = composerRef.current;
@@ -1752,6 +1728,8 @@ export function App() {
     mutationFn: () => api.clearMessages({ roomId: activeRoom?.id ?? 0 }),
     onSuccess: async () => {
       clearStateSnapshot();
+      setHistoryBefore(null);
+      queryClient.removeQueries({ queryKey: ["roomHistory", activeRoom?.id] });
       setConfirmClear(false);
       chooseReplyTo(null);
       await invalidate();
@@ -1762,7 +1740,10 @@ export function App() {
 
   const deleteMessage = useMutation({
     mutationFn: (id: number) => api.deleteMessage({ id }),
-    onSuccess: invalidate,
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["roomHistory", activeRoom?.id] });
+      await invalidate();
+    },
     onError: () => setNotice("刪除訊息失敗，請再試一次。"),
   });
 
@@ -1817,16 +1798,8 @@ export function App() {
   // 群聊句式：爸爸說「群聊／你們聊天／隨便聊一下」就是要全員參與接話，
   // 不是只叫小米一人回。以前這些句式沒被認出，小米獨講、其他人沒收到。
   // 「群聊有障礙」這類抱怨句不觸發（群聊後面接的是問題描述，不是命令）。
-  const isGroupChat = (text: string): boolean =>
-    /(^|[，。！？、\s])群聊(吧|一下|開始|模式|起來|囉|啦|[。！!？?、\s]|$)/.test(text) ||
-    /(開始|來|開)群聊/.test(text) ||
-    /你們(自己|大家|幾個|全部)?[^，。！？]{0,10}(聊聊天|聊天|聊聊|聊一下|隨便聊|閒聊|接話)/.test(text) ||
-    /(大家|全體|所有人|每個人)[^，。！？]{0,8}(聊聊天|聊天|聊聊|閒聊|接話)/.test(text) ||
-    /(一起|互相)(聊聊天|聊天|聊聊|接話)/.test(text) ||
-    /(隨便聊|自由聊天|開始聊天|聊起來|閒聊一下|聊聊天吧)/.test(text);
-
   const callsEveryone = (text: string): boolean =>
-    isGroupChat(text) ||
+    isGroupChatIntent(text) ||
     /@(全體|all)/i.test(text) ||
     /(點名|報到|全體回答|大家都回答|所有人回答|一起回答|都回答|每個人回答|全部回答)/.test(text) ||
     // 「剩下所有人進行5回合交叉辯論」「大家參與辯論」也是叫全體
@@ -1900,27 +1873,48 @@ export function App() {
       setNotice(`${error} 處理後按辯論列的「繼續辯論」，或「跳過這棒」。`);
       return;
     }
-    if (!debate) return;
-    if (debate.status === "done") {
-      setNotice(`辯論 ${debate.rounds} 回合跑滿，裁判總結完成。`);
-    } else if (debate.status === "waiting") {
-      const name = debate.phase === "verdict" ? "小米裁判" : debate.memberNames[debate.progress];
-      setNotice(`辯論第 ${Math.min(debate.round, debate.rounds)}/${debate.rounds} 回合，等 ${name ?? "下一位"} 回覆；回覆一到自動接下一棒，跑滿 ${debate.rounds} 回合才停。`);
-    } else {
-      setNotice(`辯論進行中：第 ${Math.min(debate.round, debate.rounds)}/${debate.rounds} 回合。`);
-    }
+    if (debate) setNotice("");
   };
 
-  const startDebate = async (text: string, rounds: number, participants: Member[]) => {
-    if (!activeRoom) return;
+  const openDebateSetup = (topic = "", fromComposer = false, suggested: Member[] = []) => {
+    setDebateTopic(topic.slice(0, 2000));
+    setDebateRounds(debateRoundsIn(topic) ?? 3);
+    setDebateSides(Object.fromEntries(suggested.map((m, i) => [m.id, i % 2 === 0 ? "正方" : "反方"])));
+    setDebateSetupError("");
+    setDebateFromComposer(fromComposer);
+    setDebateSetupOpen(true);
+  };
+  const startDebate = async (text: string, rounds: number, participants: Member[], sides: Array<"正方" | "反方">) => {
+    if (!activeRoom) return null;
     const result = await api.startDebate({
       roomId: activeRoom.id,
       topic: text,
       rounds,
       memberIds: participants.map((m) => m.id),
+      sides,
     });
     await invalidate();
     debateNotice(result.debate, result.error);
+    return result;
+  };
+  const confirmDebate = async () => {
+    const participants = joined.filter(m => debateSides[m.id]);
+    if (!debateTopic.trim()) { setDebateSetupError("請輸入辯論題目。"); return; }
+    if (!participants.some(m => debateSides[m.id] === "正方") || !participants.some(m => debateSides[m.id] === "反方")) {
+      setDebateSetupError("正方與反方各需至少一位成員。"); return;
+    }
+    if (participants.length > 10) { setDebateSetupError("辯論成員最多 10 位。"); return; }
+    setBusy(true);
+    try {
+      const result = await startDebate(debateTopic.trim(), debateRounds, participants,
+        participants.map(m => debateSides[m.id] as "正方" | "反方"));
+      if (!result?.ok) { setDebateSetupError(result?.error ?? "啟動辯論失敗。"); return; }
+      if (debateFromComposer && draftRef.current === draft) {
+        setDraftAndPersist(""); chooseReplyTo(null);
+      }
+      setDebateSetupOpen(false);
+    } catch { setDebateSetupError("啟動辯論失敗，請再試一次。"); }
+    finally { setBusy(false); }
   };
 
   // 群聊回合數：「聊3回合」照打的；「聊10分鐘」換算回合（每回合全員接話
@@ -1949,35 +1943,21 @@ export function App() {
     seated = false,
   ): Member[] => {
     const excluded = excludedFrom(text);
-    const notExcluded = (m: Member) => !excluded.some((e) => e.id === m.id);
     // 明確指定對象（「GPT 跟 Claude 你們聊聊」「@GPT @Claude 群聊」）就只邀
     // 那幾位加小米，不拉全員；明說全體/大家/所有人，或沒指定對象，才全員。
-    const explicitEveryone = /(@全體|全體|所有人|每個人|大家|全部人|全部成員)/.test(text);
-    const directed = joined.filter((m) => explicitlyDirected(text, m) && notExcluded(m));
+    const explicitEveryone = /(@全體|@all|全體|所有人|每個人|大家|全部人|全部成員)/i.test(text);
+    const directed = joined.filter((m) => explicitlyDirected(text, m));
     const mentioned = joined.filter(
       (m) =>
         m.id !== host?.id &&
-        notExcluded(m) &&
         (NAME_ALIASES[m.name.toLowerCase()] ?? [m.name]).some((name) =>
           text.toLowerCase().includes(name.toLowerCase()),
         ),
     );
-    const specified = directed.length > 0 ? directed : mentioned;
-    let base: Member[];
-    if (seated && responders.length >= 2) {
-      base = responders.filter(notExcluded);
-    } else if (!explicitEveryone && specified.length >= 2) {
-      base = specified;
-    } else {
-      base = joined.filter(notExcluded);
-    }
-    // 小米也加入接話（除非明說不用他），排第一開話題。
-    if (host && notExcluded(host) && !base.some((m) => m.id === host.id)) {
-      base = [host, ...base];
-    }
-    return [...base].sort((a, b) =>
-      a.id === host?.id ? -1 : b.id === host?.id ? 1 : 0,
-    );
+    return selectGroupChatParticipants({
+      joined, hostId: host?.id ?? null, directed, mentioned, responders,
+      excludedIds: excluded.map(member => member.id), explicitEveryone, seated,
+    });
   };
 
   type GroupChatState = NonNullable<State["groupChat"]>;
@@ -1987,18 +1967,8 @@ export function App() {
       return;
     }
     if (!chat) return;
-    if (chat.status === "done") {
-      setNotice(
-        chat.skippedNames.length > 0
-          ? `群聊 ${chat.rounds} 回合聊完，未參與（中轉失敗或跳過）：${[...new Set(chat.skippedNames)].join("、")}。`
-          : `群聊 ${chat.rounds} 回合聊完，${chat.memberNames.join("、")} 都參與了。`,
-      );
-    } else if (chat.status === "waiting") {
-      const name = chat.memberNames[chat.progress];
-      setNotice(`群聊第 ${Math.min(chat.round, chat.rounds)}/${chat.rounds} 回合，等 ${name ?? "下一位"} 接話；回覆一到自動接下一位，跑滿 ${chat.rounds} 回合才停。`);
-    } else {
-      setNotice(`群聊進行中：第 ${Math.min(chat.round, chat.rounds)}/${chat.rounds} 回合，大家依序接話。`);
-    }
+    setNotice(chat.status === "done" && chat.skippedNames.length
+      ? `群聊部分完成，未參與：${[...new Set(chat.skippedNames)].join("、")}。` : "");
   };
 
   const startGroupChat = async (text: string, participants: Member[]) => {
@@ -2022,9 +1992,7 @@ export function App() {
     if (!activeRoom || responders.length === 0) return;
     const errors: string[] = [];
     const replied: string[] = [];
-    const waiting: string[] = [];
     let inviteIds: number[] = [];
-    let dispatchNotice = "";
     const runOne = async (
       member: Member,
       index: number,
@@ -2053,8 +2021,7 @@ export function App() {
         hostMemberId: opts?.integrate?.hostId,
       });
       if (!result.ok && result.error) errors.push(result.error);
-      if (result.ok && result.message?.authorKind === "relay") waiting.push(member.name);
-      else if (result.ok) replied.push(member.name);
+      if (result.ok && result.message?.authorKind !== "relay") replied.push(member.name);
       if (result.inviteMemberIds.length > 0) inviteIds = result.inviteMemberIds;
       await invalidate();
       return result;
@@ -2087,7 +2054,7 @@ export function App() {
       };
       if (batch.length === 0) return;
       let parallel = mode === "race";
-      if (batch.length > 1) {
+      if (mode === "discuss" && batch.length > 1) {
         try {
           const plan = await api.planDispatch({
             roomId: activeRoom.id,
@@ -2096,11 +2063,19 @@ export function App() {
             userText,
           });
           parallel = plan.parallel;
-          dispatchNotice = `小米判斷：${plan.parallel ? "不用排隊，同時送出" : "需要排隊，依序送出"}（${plan.reason}）`;
-          setNotice(dispatchNotice);
+
         } catch {
-          parallel = mode !== "debate" && mode !== "split";
+          parallel = true;
         }
+      }
+      if (!parallel && batch.length > 1) {
+        const steps = batch.map((m, i) => ({ memberId: m.id, stage: (stageWithProvisional(m, i) ?? "").slice(0, 300) }));
+        if (integrate && host) steps.push({ memberId: host.id, stage: "整合被邀請成員的回覆，只交一份最終版。只採用會改變結論、風險或交付內容的意見，不要再邀人。" });
+        const result = await api.startSequence({ roomId: activeRoom.id, mode, steps });
+        if (!result.ok) errors.push(result.error ?? "派工啟動失敗");
+        else setNotice("已建立依序派工，下一棒會等待上一棒成果。");
+        await invalidate();
+        return;
       }
       if (parallel) {
         setTyping(batch.filter((m) => m.kind === "builtin"));
@@ -2152,7 +2127,7 @@ export function App() {
         responders.some((m) => m.id === host.id) &&
         responders.some((m) => m.kind === "external") &&
         !/(點名|報到)/.test(userText) &&
-        !isGroupChat(userText);
+        !isGroupChatIntent(userText);
       await runBatch(
         responders,
         (m, i) => stageInstructionFor(i, responders.length, m),
@@ -2188,23 +2163,35 @@ export function App() {
       }
     }
     setTyping([]);
-    const summaryParts: string[] = [];
-    if (dispatchNotice) summaryParts.push(dispatchNotice);
-    if (responders.length > 1 || waiting.length > 0) {
-      if (replied.length > 0) summaryParts.push(`已回覆：${[...new Set(replied)].join("、")}`);
-      if (waiting.length > 0)
-        summaryParts.push(`等待回覆（未驗證：已送出待確認，還不能算上線，不阻塞你先看已回覆的）：${[...new Set(waiting)].join("、")}`);
-    }
-    if (errors.length > 0) summaryParts.push(errors.join("；"));
-    if (summaryParts.length > 0) setNotice(summaryParts.join("；"));
+    if (errors.length) setNotice(errors.join("；"));
   };
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || !activeRoom || busy) return;
+    if (!text || !activeRoom || busy || state.isPlaceholderData || (roomId && roomId !== activeRoom.id)) return;
+    if (mode === "debate" || debateRoundsIn(text)) {
+      openDebateSetup(text, true, debateParticipantsFor(text, respondersFor(text)));
+      return;
+    }
+    const replyTarget = replyTo;
+    let responders = respondersFor(text);
+    const replyMember = replyTarget?.memberId
+      ? joined.find((m) => m.id === replyTarget.memberId)
+      : undefined;
+    if (
+      replyMember &&
+      responders.length === 1 &&
+      responders[0]?.id === host?.id &&
+      replyMember.id !== host?.id
+    ) {
+      responders = [replyMember];
+    }
+    if (mode === "race" && responders.length < 2) {
+      setNotice("競答至少要選 2 位參賽成員；請點選座位後再送出。");
+      return;
+    }
     setBusy(true);
     setNotice("");
-    const replyTarget = replyTo;
     const sentRoomId = activeRoom.id;
     // 按下送出立刻清框：爸爸馬上打下一句也不會被「送出完成才清」吃掉。
     // 貼上失敗才把原文還原回來（輸入框還是空的時候）。
@@ -2220,20 +2207,6 @@ export function App() {
       });
       posted = true;
       await invalidate();
-      let responders = respondersFor(text);
-      const replyMember = replyTarget?.memberId
-        ? joined.find((m) => m.id === replyTarget.memberId)
-        : undefined;
-      if (
-        replyMember &&
-        responders.length === 1 &&
-        responders[0]?.id === host?.id &&
-        replyMember.id !== host?.id
-      ) {
-        responders = [replyMember];
-      }
-      const rounds = debateRoundsIn(text);
-      const participants = rounds ? debateParticipantsFor(text, responders) : [];
       const activeChat = data?.groupChat;
       if (
         activeChat &&
@@ -2243,9 +2216,7 @@ export function App() {
         await api.stopGroupChat({ roomId: sentRoomId });
         await invalidate();
         setNotice("群聊已停止，已聊的回合保留在紀錄裡。");
-      } else if (rounds && participants.length >= 2) {
-        await startDebate(text, rounds, participants);
-      } else if (mode === "discuss" && isGroupChat(text)) {
+      } else if (mode === "discuss" && isGroupChatIntent(text)) {
         // 群聊走伺服器引擎：全員依序接話、多回合，不再只叫小米一人回。
         const chatParticipants = groupChatParticipantsFor(text, responders);
         if (chatParticipants.length >= 2) {
@@ -2254,7 +2225,7 @@ export function App() {
           setNotice("群聊至少要 2 位成員，先到成員名單把人加進來。");
         }
       } else if (responders.length === 0) {
-        setNotice("訊息已貼上。點上方座位選成員，再按「成員發言」。");
+        setNotice("訊息已貼上。請先選擇上方成員，再輸入訊息送出。");
       } else {
         // 沒明確點名、但提到其他 AI：先給小米判斷需不需要叫他們。
         const judge =
@@ -2287,42 +2258,6 @@ export function App() {
     }
   };
 
-  const speakNow = async () => {
-    if (!activeRoom || busy) return;
-    const responders = joined.filter((m) => selected.includes(m.id));
-    if (responders.length === 0) {
-      setNotice("先點上方座位，選本輪要發言的成員。");
-      return;
-    }
-    if (mode !== "discuss" && responders.length < 2) {
-      setNotice(`「${MODES.find((m) => m.id === mode)?.label}」至少要 2 位：先點座位多選成員，或訊息打 @全體。`);
-      return;
-    }
-    setBusy(true);
-    setNotice("");
-    try {
-      const lastText = [...messages].reverse().find((m) => m.authorKind === "user")?.body ?? "";
-      const rounds = debateRoundsIn(lastText);
-      if (rounds && responders.length >= 2) {
-        await startDebate(lastText, rounds, debateParticipantsFor(lastText, responders));
-      } else if (mode === "discuss" && isGroupChat(lastText) && responders.length >= 2) {
-        await startGroupChat(lastText, groupChatParticipantsFor(lastText, responders, true));
-      } else {
-        await runResponders(responders, messages[messages.length - 1]?.id, [], lastText);
-      }
-      setSelected(host ? [host.id] : []);
-    } finally {
-      setBusy(false);
-      setTyping([]);
-    }
-  };
-
-  const saveWorkflow = async (wf: Workflow) => {
-    if (!activeRoom) return;
-    await api.updateWorkflow({ roomId: activeRoom.id, workflow: wf });
-    await invalidate();
-  };
-
   const workflowNotice = (wf: Workflow | null, error: string | null) => {
     if (error && error !== "流程進行中") {
       setNotice(`${error} 處理後按「繼續流程」，或「跳過這棒」。`);
@@ -2331,9 +2266,9 @@ export function App() {
     if (!wf) return;
     const stage = wf.stages[wf.currentStage];
     if (wf.status === "waiting" && stage) {
-      setNotice(`「${stage.label}」等 ${stage.memberNames.join("、")} 回覆中；回覆一到流程自動接下一棒。`);
+      setNotice(""); // 目前等待成員由即時流程列顯示，避免提示過期。
     } else if (wf.status === "done") {
-      setNotice("協作流程完成：最終版在聊天紀錄裡，未完成的已標未驗證。可以匯出存檔了。");
+      setNotice("");
     } else if (error === "流程進行中") {
       setNotice("流程進行中，稍等一下。");
     }
@@ -2350,56 +2285,166 @@ export function App() {
       return;
     }
     // 已打好但還沒啟動的任務草稿不覆蓋；只有任務欄是空的才帶入輸入框內容。
-    if (!workflowTask.trim() && draft.trim()) setWorkflowTask(draft.trim());
+    if (planningRequest.current) return;
+    const current = activeRoom.workflow;
+    if ((current && current.status !== "done" && !current.manualStop) ||
+        (data?.sequence && !["done", "stopped"].includes(data.sequence.status)) ||
+        (data?.debate && data.debate.status !== "done") ||
+        (data?.groupChat && data.groupChat.status !== "done")) {
+      setNotice("房間已有工作，請先完成或停止，再規劃新流程。"); return;
+    }
+    const text = draft.trim();
+    if (text && !replyTo && (!workflowTask.trim() || workflowTask.trim() === text)) {
+      if (text.length > 2000) { setNotice("流程任務最多 2000 字，請縮短後再規劃。"); return; }
+      setWorkflowTask(text);
+      void startWorkflow(text);
+      return;
+    }
+    if (!workflowTask.trim() && text) setWorkflowTask(text);
     setWorkflowTaskError("");
     setWorkflowTaskOpen(true);
   };
 
-  const startWorkflow = async () => {
-    if (!activeRoom || busy) return;
-    const task = workflowTask.trim();
-    if (!task) {
-      setWorkflowTaskError("先安排任務：寫下要大家協作完成什麼，再按「開始流程」。");
+  const cancelPlanning = () => {
+    planningRequest.current = null;
+    setPlanningRoom(null);
+    setNotice("已取消規劃，任務草稿仍保留。");
+  };
+
+  const startWorkflow = async (requestedTask = workflowTask) => {
+    if (!activeRoom || busy || planningRequest.current) return;
+    const task = requestedTask.trim();
+    if (!task || task.length > 2000 || joined.length === 0) {
+      setWorkflowTaskError(!task ? "請先填寫任務內容。" : task.length > 2000 ? "任務最多 2000 字。" : "請先加入成員。");
+      setWorkflowTaskOpen(true);
       return;
     }
-    if (joined.length === 0) {
-      setWorkflowTaskError("還沒有成員加入，先到成員名單加入成員。");
-      return;
-    }
+    const room = activeRoom.id;
+    const id = ++planningCounter.current;
+    planningRequest.current = { id, roomId: room };
+    setPlanningRoom(room);
+    setWorkflowTask(task);
     setWorkflowTaskOpen(false);
+    setWorkflowTaskError("");
+    setNotice("");
+    try {
+      const { workflow } = await api.planWorkflow({ roomId: room, task, previewOnly: true });
+      if (planningRequest.current?.id !== id) return;
+      setWorkflowDraftNotice("");
+      setWorkflowProposal({ roomId: room, workflow: {
+        ...workflow, stages: workflow.stages.map(stage => ({ ...stage, uiId: ++proposalStageId.current })),
+      } });
+    } catch (error) {
+      if (planningRequest.current?.id !== id) return;
+      const known = ["主 AI 回傳的派工資料不完整，請重新規劃。", "主 AI 規劃服務暫時無法使用，請稍後重試。", "找不到這個房間"];
+      setWorkflowTaskError(error instanceof Error && known.includes(error.message)
+        ? error.message : "無法連線至規劃服務，請確認預覽服務仍在執行後重試。");
+      setWorkflowTaskOpen(true);
+    } finally {
+      if (planningRequest.current?.id === id) {
+        planningRequest.current = null;
+        setPlanningRoom(null);
+      }
+    }
+  };
+
+  const editProposalStages = (edit: (stages: Stage[]) => Stage[]) => {
+    setWorkflowProposal(prev => prev && ({ ...prev, workflow: { ...prev.workflow, stages: edit(prev.workflow.stages) } }));
+  };
+  const patchProposalStage = (index: number, patch: Partial<Stage>) =>
+    editProposalStages(stages => stages.map((stage, i) => i === index ? { ...stage, ...patch } : stage));
+  const markDependencies = (stages: Stage[], from: number) => markProposalDependencies(stages, from);
+  const patchProposalWithDependencies = (index: number, patch: Partial<Stage>) =>
+    editProposalStages(stages => markDependencies(
+      stages.map((stage, i) => i === index ? { ...stage, ...patch } : stage), index + 1,
+    ));
+  const moveProposalStage = (index: number, delta: number) => editProposalStages(stages => {
+    const target = index + delta;
+    if (target < 1 || target >= stages.length) return stages;
+    const next = [...stages];
+    [next[index], next[target]] = [next[target]!, next[index]!];
+    return markDependencies(next, Math.min(index, target));
+  });
+  const draftProposalStage = async (index: number, key: PlannedStageKey, memberId: number) => {
+    if (!workflowProposal) return;
+    setBusy(true);
+    setWorkflowDraftNotice("");
+    try {
+      const result = await api.draftWorkflowStage({
+        task: workflowProposal.workflow.task, key, memberId,
+        context: proposalDraftContext(workflowProposal.workflow.stages, index),
+      });
+      if (!result.generated) {
+        setWorkflowDraftNotice("主 AI 擬稿失敗，請在該階段重新擬稿。");
+        return;
+      }
+      patchProposalWithDependencies(index, { instruction: result.instruction, deliverable: result.deliverable, reason: result.reason,
+        draftNeeded: false, manualInstruction: false, manualReview: false, manualDeliverable: false, manualReason: false });
+    } catch {
+      setWorkflowDraftNotice("擬稿失敗，請在該階段按「主 AI 重新擬稿」。");
+    } finally { setBusy(false); }
+  };
+  const addProposalStage = (key: PlannedStageKey) => {
+    if (!workflowProposal || workflowProposal.workflow.stages.length >= 13 || !joined.length) return;
+    const member = joined.find(m => m.kind === "builtin") ?? joined[0];
+    if (!member) return;
+    const uiId = ++proposalStageId.current;
+    editProposalStages(stages => [...stages, {
+      uiId, key, label: STAGE_LABELS[key], memberIds: [member.id], memberNames: [member.name], reason: "等待主 AI 擬稿",
+      deliverable: "", instruction: "", draftNeeded: true, status: "pending", progress: 0, waitingMessageId: null,
+    }]);
+  };
+
+  const confirmWorkflow = async () => {
+    if (!workflowProposal || busy || activeRoom?.id !== workflowProposal.roomId) return;
+    const { roomId, workflow } = workflowProposal;
+    const planned = workflow.stages.filter(isPlannedStage);
+    if (!planned.length || planned.some(stage => stage.memberIds.length !== 1 || missingProposalFields(stage).length)) return;
     setBusy(true);
     setNotice("");
-    const draftText = draft.trim();
-    const sentRoomId = activeRoom.id;
-    // 任務就是輸入框那句時立刻清框，不等流程跑完才清（免得吃掉接著打的字）。
-    if (draftText === task) setDraftAndPersist("", sentRoomId);
-    stickToBottomRef.current = true;
     let posted = false;
     try {
-      // 任務若就是爸爸上一句話（他自己點了「用上一句」），不重複貼一次。
-      const alreadyPosted = !draftText && task === lastUserBody;
-      posted = alreadyPosted;
-      if (!alreadyPosted) {
-        await api.postUserMessage({ roomId: sentRoomId, body: task });
-        posted = true;
-        await invalidate();
+      const prepared = workflow.stages.map(stage => ({ ...stage }));
+      const pending = prepared.map((stage, index) => ({ stage, index }))
+        .filter(({ stage }) => isPlannedStage(stage) && (stage.draftNeeded || !stage.instruction?.trim()));
+      let failed = false;
+      for (let offset = 0; offset < pending.length; offset += 3) {
+        const batch = pending.slice(offset, offset + 3);
+        const context = proposalDraftContext(prepared, batch.at(-1)!.index);
+        const items = batch.flatMap(({ stage, index }) =>
+          isPlannedStage(stage) && stage.memberIds[0] ? [{ index, key: stage.key, memberId: stage.memberIds[0] }] : []);
+        if (items.length !== batch.length) { failed = true; continue; }
+        try {
+          const result = await api.draftWorkflowStages({ task: workflow.task, context, items });
+          if (!result.generated) { failed = true; continue; }
+          for (const draft of result.drafts) {
+            const stage = prepared[draft.index];
+            if (!stage || !items.some(i => i.index === draft.index)) { failed = true; continue; }
+            Object.assign(stage, applyProposalDraft(stage, draft));
+          }
+        } catch { failed = true; }
       }
-      await api.planWorkflow({ roomId: sentRoomId, task });
-      await invalidate();
-      const result = await api.advanceWorkflow({ roomId: sentRoomId });
-      await invalidate();
-      // 流程真的啟動了才清任務草稿；失敗保留，重新打開面板還在。
+      setWorkflowProposal(prev => prev && prev.roomId === roomId ? { ...prev, workflow: { ...prev.workflow, stages: prepared } } : prev);
+      if (failed) {
+        setWorkflowDraftNotice("部分階段擬稿失敗，請重試確認或手動編輯。");
+        return;
+      }
+      const stages = prepared.filter(isPlannedStage).map(stage => ({
+        key: stage.key, memberIds: stage.memberIds, reason: stage.reason,
+        deliverable: stage.deliverable || "", instruction: stage.instruction!.trim(),
+      }));
+      const alreadyPosted = !draft.trim() && workflow.task === lastUserBody;
+      await api.planWorkflow({ roomId, task: workflow.task, stages, postTask: !alreadyPosted });
+      posted = true;
+      if (draftRoomRef.current === roomId && draftRef.current.trim() === workflow.task) setDraftAndPersist("", roomId);
+      setWorkflowProposal(null);
       setWorkflowTask("");
+      const result = await api.advanceWorkflow({ roomId });
+      await invalidate();
       workflowNotice(result.workflow, result.error);
     } catch {
-      if (!posted && draftText === task && !draftRef.current) {
-        setDraftAndPersist(task, sentRoomId);
-      }
-      setNotice("啟動協作流程失敗，任務草稿已保留，再按「一鍵流程」可重試。");
-    } finally {
-      setBusy(false);
-      setTyping([]);
-    }
+      setNotice(posted ? "任務已貼上，流程啟動失敗，請檢查派工後重試。" : "流程啟動失敗，請重試。");
+    } finally { setBusy(false); setTyping([]); }
   };
 
   const continueWorkflow = async () => {
@@ -2606,8 +2651,26 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, data?.groupChat, busy]);
 
-  const exportArchive = () => {
+  const exportArchive = async () => {
     if (!activeRoom) return;
+    const roomId = activeRoom.id;
+    const archiveMessages: Message[] = [];
+    let archiveEvents: RelayEvent[] = [];
+    try {
+      let after = 0;
+      let through: number | undefined;
+      do {
+        const page = await api.exportRoomPage({ roomId, after, ...(through ? { through } : {}) });
+        archiveMessages.push(...page.messages);
+        if (!after) archiveEvents = page.events;
+        through = page.through;
+        if (page.next === null) break;
+        after = page.next;
+      } while (true);
+    } catch {
+      setNotice("匯出失敗，請稍後重試。");
+      return;
+    }
     const wf = activeRoom.workflow;
     const lines: string[] = [
       `# ${activeRoom.title} · 協作存檔`,
@@ -2619,14 +2682,14 @@ export function App() {
         lines.push(`- ${stage.label} → ${stage.memberNames.join("、")}（${stage.reason}）[${stage.status}]`);
       }
     }
-    if ((data?.relayEvents ?? []).length > 0) {
+    if (archiveEvents.length > 0) {
       lines.push("\n## 中轉派送紀錄");
-      for (const e of data?.relayEvents ?? []) {
+      for (const e of archiveEvents) {
         lines.push(`- ${e.createdAt} [${e.memberName} #${e.messageId}] ${e.event}${e.detail ? `（${e.detail}）` : ""}`);
       }
     }
     lines.push("\n## 聊天紀錄");
-    for (const m of messages) {
+    for (const m of archiveMessages) {
       if (m.authorKind === "relay") {
         lines.push(`\n### ${m.authorName}（${m.relayStatus === "queued" ? "排隊中" : m.relayStatus === "sent" ? "已送達等回覆" : m.relayStatus === "failed" ? `中轉失敗：${m.relayDetail}` : "已派工未確認送達"}，未回覆）`);
       } else {
@@ -2656,6 +2719,18 @@ export function App() {
       </OneScreen>
     );
   }
+  if (roomId && (state.isPlaceholderData || (activeRoom && activeRoom.id !== roomId))) {
+    return (
+      <OneScreen maxWidth="100%" className="items-center justify-center gap-3 bg-[var(--bg)] px-6 text-center">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <p>{state.isError ? "房間載入失敗" : "正在切換房間…"}</p>
+        {state.isError && <>
+          <button type="button" onClick={() => void state.refetch()}>重試</button>
+          <button type="button" onClick={() => setRoomId(activeRoom?.id)}>返回原房間</button>
+        </>}
+      </OneScreen>
+    );
+  }
   if (!data || !activeRoom) {
     return (
       <OneScreen maxWidth="100%" className="items-center justify-center gap-3 bg-[var(--bg)] px-6 text-center">
@@ -2677,7 +2752,7 @@ export function App() {
 
   return (
     <OneScreen maxWidth="100%" className="bg-[var(--bg)] text-[var(--text)]">
-      <header className="border-b border-[var(--border)] bg-[var(--surface)] px-3 pt-safe">
+      <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 pt-safe">
         <div className="flex items-center gap-1.5 py-1.5">
           <button type="button" className="flex min-w-0 items-center gap-0.5 text-left"
             onClick={() => setPanel("rooms")} aria-label="切換或管理房間"
@@ -2723,11 +2798,12 @@ export function App() {
                   isSelected ? "" : "bg-[var(--surface-2)] opacity-45 saturate-50"
                 }`}
                 style={isSelected ? { backgroundColor: m.color, color: textOn(m.color) } : undefined}
-                onClick={() =>
+                onClick={() => {
                   setSelected((prev) =>
                     prev.includes(m.id) ? prev.filter((id) => id !== m.id) : [...prev, m.id],
-                  )
-                }
+                  );
+                  if (notice === "競答至少要選 2 位參賽成員；請點選座位後再送出。") setNotice("");
+                }}
               >
                 <span className="hidden sm:inline-flex">
                   <Avatar text={m.avatar} color={m.color} size={22} />
@@ -2748,6 +2824,23 @@ export function App() {
         </div>
       </header>
 
+      {data?.sequence && !["done", "stopped"].includes(data.sequence.status) && (
+        <section className="mx-3 my-2 rounded-xl border border-[var(--line)] p-3 text-sm">
+          <div>依序派工 · 第 {data.sequence.index + 1}/{data.sequence.steps.length} 棒 · {members.find(m => m.id === data.sequence?.steps[data.sequence.index]?.memberId)?.name ?? "成員"}</div>
+          <div>{data.sequence.status === "failed" ? (data.sequence.error || "這一棒失敗") : "等待本棒完成後繼續"}</div>
+          <div className="mt-2 flex gap-3">
+            {(["retry", "skip", "stop"] as const).filter(c => c === "stop" || data.sequence?.status === "failed").map(c => (
+              <button key={c} disabled={busy && c !== "stop"} onClick={async () => {
+                try {
+                  const result = await api.controlSequence({ roomId: activeRoom.id, control: c });
+                  if (!result.ok) setNotice(result.error ?? "操作失敗");
+                  await invalidate();
+                } catch { setNotice("派工操作失敗，請重試"); }
+              }}>{c === "retry" ? "重試本棒" : c === "skip" ? "跳過本棒" : "停止派工"}</button>
+            ))}
+          </div>
+        </section>
+      )}
       {activeRoom.workflow && (
         <WorkflowBar
           workflow={activeRoom.workflow}
@@ -2757,17 +2850,21 @@ export function App() {
           onSkip={() => void skipWorkflowTurn()}
           onRetryRelay={() => void retryWorkflowRelay()}
           onStop={async () => {
-            const wf = structuredClone(activeRoom.workflow) as Workflow;
-            wf.status = "stopped";
-            const stage = wf.stages[wf.currentStage];
-            if (stage && stage.status === "running") stage.status = "pending";
-            await saveWorkflow(wf);
+            const result = await api.stopWorkflow({ roomId: activeRoom.id });
+            if (!result.ok) setNotice("流程狀態已變更，請重新查看。");
+            await invalidate();
           }}
           onClear={async () => {
             await api.clearWorkflow({ roomId: activeRoom.id });
             await invalidate();
           }}
           onExport={exportArchive}
+          onShowOutput={() => {
+            const id = [...activeRoom.workflow!.stages].reverse().flatMap(st => [...(st.outputIds ?? [])].reverse())[0];
+            const element = id ? document.getElementById(`msg-${id}`) : null;
+            if (element) element.scrollIntoView({ behavior: "smooth", block: "start" });
+            else setNotice("成果不在目前載入的紀錄，請載入較早紀錄查看。");
+          }}
         />
       )}
 
@@ -2811,7 +2908,17 @@ export function App() {
 
       <OneScreen.Fill scroll className="px-3 py-3" >
         <div ref={scrollRef} className="mx-auto max-w-4xl space-y-3">
-          {messages.map((message) => {
+          {(messages.length >= 300 || historyBefore !== null) && (
+            <div className="flex justify-center">
+              {history.isError ? <button onClick={() => { rememberScroll(); void history.refetch(); }}>載入失敗，重試</button>
+                : historyBefore === null ? <button className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-sm"
+                    onClick={() => { if (messages[0]) { rememberScroll(); setHistoryBefore(messages[0].id); } }}>載入較早紀錄</button>
+                : history.hasNextPage ? <button className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-sm" disabled={history.isFetching}
+                    onClick={() => { rememberScroll(); void history.fetchNextPage(); }}>{history.isFetching ? "載入中…" : "載入更早紀錄"}</button>
+                : history.isFetching ? <span className="text-sm text-[var(--dim)]">載入中…</span> : <span className="text-sm text-[var(--dim)]">已到紀錄開頭</span>}
+            </div>
+          )}
+          {displayMessages.map((message) => {
             if (message.authorKind === "relay") {
               return (
                 <RelayCard
@@ -2827,6 +2934,20 @@ export function App() {
                   onNotice={setNotice}
                 />
               );
+            }
+            if (message.body.startsWith("**派工表**")) {
+              return <details key={message.id} id={`msg-${message.id}`}
+                className="rounded-2xl bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--dim)]">
+                <summary className="cursor-pointer font-bold">派工表 · 查看安排</summary>
+                <div className="mt-2"><RichText body={message.body} /></div>
+              </details>;
+            }
+            if (message.authorKind === "system" && message.body.startsWith("工作室開張。")) {
+              return <details key={message.id} id={`msg-${message.id}`}
+                className="rounded-2xl bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--dim)]">
+                <summary className="cursor-pointer font-bold">工作室使用提示</summary>
+                <div className="mt-2"><RichText body={message.body} /></div>
+              </details>;
             }
             if (message.authorKind === "system") {
               return (
@@ -2848,14 +2969,14 @@ export function App() {
             return (
               <article key={message.id} id={`msg-${message.id}`} className={`flex gap-2.5 ${isUser ? "flex-row-reverse" : ""}`}>
                 <Avatar
-                  text={isUser ? "爸" : (member?.avatar ?? message.authorName.slice(0, 1))}
+                  text={isUser ? "你" : (member?.avatar ?? message.authorName.slice(0, 1))}
                   color={isUser ? "#e8ecf4" : message.authorColor}
                   size={32}
                 />
                 <div className={`min-w-0 max-w-[92%] sm:max-w-[85%] ${isUser ? "text-right" : ""}`}>
                   <p className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-[var(--dim)]"
                     style={isUser ? { justifyContent: "flex-end" } : undefined}>
-                    <span className="text-sm font-bold text-[var(--text)]">{message.authorName}</span>
+                    <span className="text-sm font-bold text-[var(--text)]">{isUser ? "你" : message.authorName}</span>
                     {member && <span>{member.role}</span>}
                     {message.relayStatus === "api" && (
                       <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400">API 直連</span>
@@ -2936,7 +3057,7 @@ export function App() {
       </OneScreen.Fill>
 
       {/* 提示浮在輸入區上方，不佔版面：背景刷新跳出提示時，聊天區與輸入框都不移位。 */}
-      <div className="relative">
+      <div className="relative shrink-0">
         {(notice || state.error) && (
           <div className="absolute right-3 bottom-full left-3 z-30 mb-2 flex flex-col gap-2">
             {state.error && (
@@ -2973,23 +3094,30 @@ export function App() {
                   className={`flex min-w-0 flex-1 items-center justify-center gap-1 rounded-full px-1 py-1.5 text-[13px] font-bold whitespace-nowrap ${
                     mode === m.id ? "bg-[var(--surface)] shadow" : "text-[var(--dim)]"
                   }`}
-                  onClick={() => setMode(m.id)}
+                  onClick={() => {
+                    setMode(m.id);
+                    if (m.id === "debate") {
+                      const seats = joined.filter(member => selected.includes(member.id));
+                      openDebateSetup(draft.trim(), Boolean(draft.trim()), seats.length >= 2 ? seats : []);
+                    }
+                  }}
                 >
                   <span className="hidden min-[430px]:inline-flex" aria-hidden>{m.icon}</span> {m.label}
                 </button>
               ))}
             </div>
-            <button type="button" disabled={busy} onClick={openWorkflowTask}
-              aria-label="一鍵協作流程" title="先安排任務，確認後小米按缺口派工：執行→必要時審查→主持收尾一份最終版"
+            <button type="button" disabled={busy || planningRoom !== null || !!workflowProposal} onClick={openWorkflowTask}
+              aria-label="一鍵協作流程" title="由主 AI 規劃階段與成員，確認前可增減、排序及換人"
               className="inline-flex shrink-0 items-center gap-1 rounded-full border-2 border-[var(--accent)] px-2.5 py-1.5 text-[13px] font-black whitespace-nowrap text-[var(--accent)] disabled:opacity-40">
               <Workflow size={14} /> 一鍵流程
             </button>
-            <button type="button" disabled={busy} onClick={() => void speakNow()}
-              aria-label="成員發言" title={`讓本輪選好的成員（${selectedNames.join("、") || "未選"}）依「${modeInfo?.label}」模式發言`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface-2)] px-2.5 py-1.5 text-[13px] font-bold whitespace-nowrap disabled:opacity-40">
-              <Play size={14} /> 發言
-            </button>
           </div>
+          {planningRoom === activeRoom?.id && (
+            <div role="status" className="mt-1.5 flex items-center gap-2 rounded-xl bg-[var(--surface-2)] px-3 py-1.5 text-sm">
+              <span className="flex-1">主 AI 正在規劃派工與工作指令…</span>
+              <button type="button" onClick={cancelPlanning} className="rounded-full bg-[var(--surface)] px-3 font-bold">取消等待</button>
+            </div>
+          )}
           {replyTo && (
             <div className="mt-1.5 flex items-center gap-2 rounded-xl bg-[var(--surface-2)] px-3 py-1.5 text-[13px]">
               <Reply size={14} aria-hidden className="shrink-0" />
@@ -3033,7 +3161,7 @@ export function App() {
                 }
               }}
               rows={1}
-              placeholder="跟小米說… 說「群聊」大家接話；@全體 大家回答"
+              placeholder={mode === "split" ? "先選座位與順序，再輸入接力任務" : mode === "race" ? "先選參賽成員，再輸入共同題目" : "跟小米說… 說「群聊」大家接話；@全體 大家回答"}
               className="max-h-[132px] min-h-11 flex-1 resize-none overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-[15px] leading-snug"
             />
             <button type="button" disabled={busy || !draft.trim()} onClick={() => void send()}
@@ -3045,6 +3173,56 @@ export function App() {
         </div>
       </footer>
       </div>
+
+      {debateSetupOpen && (
+        <Sheet title="設定辯論" onClose={() => !busy && setDebateSetupOpen(false)}>
+          <div className="space-y-4">
+            <label className="block text-sm font-medium">
+              辯論題目
+              <textarea value={debateTopic} onChange={e => setDebateTopic(e.target.value)}
+                maxLength={2000} rows={3} placeholder="例如：AI 工作室應優先追求效率還是完整性？"
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
+            </label>
+            <label className="block text-sm font-medium">
+              辯論回合數
+              <select value={debateRounds} onChange={e => setDebateRounds(Number(e.target.value))}
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                {Array.from({ length: 9 }, (_, i) => i + 2).map(n => <option key={n} value={n}>{n} 回合</option>)}
+              </select>
+            </label>
+            <div>
+              <h3 className="font-bold">指定正反方</h3>
+              <p className="mb-2 text-xs text-[var(--dim)]">每位成員只能加入一方；正反方各至少一位。每回合由正方先發，雙方交替。</p>
+              <div className="space-y-2">
+                {joined.map(m => (
+                  <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] p-2.5">
+                    <span className="font-bold">{m.name} <span className="text-xs font-normal text-[var(--dim)]">{m.role}</span></span>
+                    <div role="group" aria-label={m.name + " 的辯論立場"} className="flex gap-1">
+                      {(["", "正方", "反方"] as const).map(side => (
+                        <button key={side} type="button" aria-pressed={(debateSides[m.id] ?? "") === side}
+                          onClick={() => setDebateSides(old => ({ ...old, [m.id]: side }))}
+                          className={`rounded-full px-3 py-1.5 text-sm font-bold ${(debateSides[m.id] ?? "") === side
+                            ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] text-[var(--dim)]"}`}>
+                          {side || "不參加"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+            {debateSetupError && <p role="alert" className="text-sm text-red-500">{debateSetupError}</p>}
+            <div className="flex gap-2">
+              <button type="button" disabled={busy} onClick={() => void confirmDebate()}
+                className="rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--on-accent)] disabled:opacity-40">
+                {busy ? "啟動中…" : "開始辯論"}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setDebateSetupOpen(false)}
+                className="rounded-full bg-[var(--surface-2)] px-5 py-2.5 font-bold">取消</button>
+            </div>
+          </div>
+        </Sheet>
+      )}
 
       {confirmClear && (
         <Sheet title="清空聊天內容" onClose={() => setConfirmClear(false)}>
@@ -3067,14 +3245,99 @@ export function App() {
         </Sheet>
       )}
 
+      {workflowProposal && (
+        <Sheet title="確認與調整流程" onClose={() => !busy && setWorkflowProposal(null)}>
+          <p className="mb-2 text-sm">任務：{workflowProposal.workflow.task}</p>
+          <p className="mb-3 text-sm text-[var(--dim)]">主 AI 已擬定工作指令。換角或調整順序後，確認時更新受影響的指令；可先自由調整。</p>
+          {workflowDraftNotice && <p role="status" className="mb-2 text-sm text-amber-700">{workflowDraftNotice}</p>}
+          {workflowProposal.workflow.stages.map((stage, index, all) => {
+            if (!isPlannedStage(stage)) return <p key={"info-" + index} className="mb-3 text-sm">派工主持：{stage.memberNames.join("、")} · {stage.reason}</p>;
+            return (
+              <section key={stage.uiId} className="mb-3 rounded-xl bg-[var(--surface-2)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-bold">{index}. {stage.label}</h3>
+                  <details className="text-sm">
+                    <summary className="cursor-pointer">排序／移除</summary>
+                  <div className="flex gap-1 text-sm">
+                    <button disabled={busy || index <= 1} onClick={() => moveProposalStage(index, -1)} className="rounded-lg bg-[var(--surface)] px-2">上移</button>
+                    <button disabled={busy || index >= all.length - 1} onClick={() => moveProposalStage(index, 1)} className="rounded-lg bg-[var(--surface)] px-2">下移</button>
+                    <button disabled={busy || all.length <= 2} onClick={() => editProposalStages(stages => markDependencies(stages.filter((_, i) => i !== index), index))}
+                      className="rounded-lg bg-[var(--surface)] px-2">移除</button>
+                  </div>
+                  </details>
+                </div>
+                {missingProposalFields(stage).length > 0 && <p role="alert" className="mt-1 text-xs text-red-600">
+                  請補上：{missingProposalFields(stage).join("、")}
+                </p>}
+                <label className="mt-2 block text-sm font-bold">負責 AI
+                  <select value={stage.memberIds[0] ?? ""} disabled={busy}
+                    className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2"
+                    onChange={e => {
+                      const member = joined.find(m => m.id === Number(e.target.value));
+                      if (!member) return;
+                      editProposalStages(stages => {
+                        const next = stages.map((s, i) => i === index ? { ...s, memberIds: [member.id], memberNames: [member.name],
+                          reason: s.manualReason ? s.reason : "已手動指定成員", draftNeeded: !s.manualInstruction, manualReview: !!s.manualInstruction } : s);
+                        return markDependencies(next, index + 1);
+                      });
+                    }}>
+                    <option value="" disabled>選擇成員</option>
+                    {joined.map(member => <option key={member.id} value={member.id}>{member.name} · {member.role}</option>)}
+                  </select>
+                </label>
+                <details className="mt-2 text-sm">
+                  <summary className="cursor-pointer font-bold">理由與交付</summary>
+                <label className="mt-2 block text-sm font-bold">派工理由
+                  <input value={stage.reason} disabled={busy} maxLength={2000}
+                    onChange={e => patchProposalStage(index, { reason: e.target.value, manualReason: true })}
+                    className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2" />
+                </label>
+                <label className="mt-2 block text-sm font-bold">預計交付
+                  <input value={stage.deliverable ?? ""} disabled={busy} maxLength={2000}
+                    onChange={e => patchProposalWithDependencies(index, { deliverable: e.target.value, manualDeliverable: true })}
+                    className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2" />
+                </label>
+                </details>
+                <details className="mt-2 text-sm">
+                  <summary className="cursor-pointer font-bold">工作指令{stage.draftNeeded ? "（確認時更新）" : stage.manualReview ? "（已保留，請確認適用調整後流程）" : ""}</summary>
+                  <textarea rows={3} value={stage.instruction ?? ""} disabled={busy} maxLength={4000}
+                    aria-label={`第 ${index} 階段「${stage.label}」工作指令`}
+                    placeholder="輸入這階段要完成的工作與交付要求"
+                    onChange={e => patchProposalWithDependencies(index, { instruction: e.target.value, draftNeeded: false, manualInstruction: true, manualReview: false })}
+                    className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2" />
+                  <button type="button" disabled={busy || !stage.memberIds[0]}
+                    aria-label={`為第 ${index} 階段「${stage.label}」重新擬稿`}
+                    onClick={() => void draftProposalStage(index, stage.key, stage.memberIds[0]!)}
+                    className="mt-1 rounded-lg bg-[var(--surface)] px-3 py-1.5 font-bold disabled:opacity-50">主 AI 重新擬稿</button>
+                </details>
+              </section>
+            );
+          })}
+          <label className="mb-3 block text-sm font-bold">新增階段
+            <select value="" disabled={busy || workflowProposal.workflow.stages.length >= 13}
+              onChange={e => { if (e.target.value) addProposalStage(e.target.value as PlannedStageKey); }}
+              className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2">
+              <option value="">選擇階段類型</option>
+              {PLANNED_STAGES.map(key => <option key={key} value={key}>{STAGE_LABELS[key]}</option>)}
+            </select>
+          </label>
+          {activeRoom?.id !== workflowProposal.roomId && <p role="alert">房間已切換，請回原房間確認。</p>}
+          <div className="sticky bottom-0 flex gap-2 bg-[var(--surface)] py-2">
+            <button disabled={busy} onClick={() => setWorkflowProposal(null)} className="flex-1 rounded-full bg-[var(--surface-2)] p-2 font-bold">取消</button>
+            <button disabled={busy || activeRoom?.id !== workflowProposal.roomId || !workflowProposal.workflow.stages.some(isPlannedStage) ||
+              workflowProposal.workflow.stages.some(s => isPlannedStage(s) && (s.memberIds.length !== 1 || missingProposalFields(s).length > 0))} onClick={() => void confirmWorkflow()}
+              className="flex-1 rounded-full bg-[var(--accent)] p-2 font-bold text-[var(--on-accent)] disabled:opacity-40">確認並開始</button>
+          </div>
+        </Sheet>
+      )}
       {workflowTaskOpen && (
         <Sheet title="安排一鍵流程任務" onClose={() => setWorkflowTaskOpen(false)}>
           <p className="text-sm text-[var(--dim)]">
-            爸爸先安排任務，按「開始流程」後才會跑：小米按缺口派工——簡單任務自己直接做，需要補位才邀一位執行，風險高才加審查，最後只交一份最終版。
+            輸入任務後，由主 AI 建議所需階段、順序與成員。你可以調整階段、成員及交付內容，確認後才開始。
           </p>
           {activeRoom.workflow && activeRoom.workflow.status !== "done" && (
             <p className="mt-2 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-sm">
-              目前已有流程進行中（{activeRoom.workflow.task}），開始新流程會取代它。
+              目前已有流程（{activeRoom.workflow.task}）。請先停止或完成，再開始新流程。
             </p>
           )}
           <label className="mt-3 block text-sm font-bold" htmlFor="workflow-task">任務內容</label>
@@ -3113,7 +3376,7 @@ export function App() {
             </button>
             <button type="button" disabled={busy} onClick={() => void startWorkflow()}
               className="inline-flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--accent)] px-4 py-2.5 font-black text-[var(--on-accent)] disabled:opacity-40">
-              <Play size={15} /> 開始流程
+              <Play size={15} /> 查看派工建議
             </button>
           </div>
         </Sheet>

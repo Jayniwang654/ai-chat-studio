@@ -1,0 +1,163 @@
+﻿<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 聊天工作室｜派工成果預覽</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10121b;color:#e8eaf5;font:15px/1.6 system-ui,"Microsoft JhengHei",sans-serif}button,select{font:inherit}button{cursor:pointer;border:1px solid #394056;border-radius:10px;background:#202536;color:inherit;padding:9px 14px}button:hover:not(:disabled){border-color:#a797ff}button:disabled{opacity:.4;cursor:default}.wrap{max-width:1160px;margin:auto;padding:32px 22px}.tag{color:#b6a9ff;font-size:12px;letter-spacing:.12em;font-weight:700}h1{font-size:clamp(26px,4vw,40px);margin:5px 0}h2{font-size:19px;margin:0 0 12px}p{margin:4px 0;color:#aab1ca}.top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:24px}.pill{border:1px solid #504677;background:#292341;color:#c9bdff;border-radius:30px;padding:5px 12px;font-size:13px}.layout{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}.panel{background:#191d2a;border:1px solid #30364a;border-radius:18px;padding:20px;min-width:0}.primary{background:#8069ee;color:white;border-color:#9885ff;font-weight:700}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:15px 0}.chat{min-height:320px;max-height:550px;overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 2px}.bubble{border:1px solid #30374d;border-radius:14px;padding:12px 15px;background:#222738;white-space:pre-wrap;overflow-wrap:anywhere}.bubble.user{background:#302950;border-color:#534582;margin-left:24px}.name{font-size:12px;font-weight:700;color:#b9adff;margin-bottom:4px}.step{display:flex;align-items:center;gap:12px;padding:13px 0;border-bottom:1px solid #30364a}.num{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:#2b3042;color:#c0c6d9;flex:none}.step.active .num{background:#8069ee;color:white}.step.done .num{background:#235d4d;color:#aaf3cf}.step.failed .num{background:#713743;color:#ffd0d6}.step strong{display:block}.step small{color:#aab1ca}.log{max-height:170px;overflow:auto;color:#aab1ca;font:12px/1.7 ui-monospace,monospace;white-space:pre-wrap}.divider{border:0;border-top:1px solid #30364a;margin:18px 0}.hint{font-size:13px;color:#aab1ca}.status{font-size:13px;color:#b9adff}select{background:#202536;color:#e8eaf5;border:1px solid #394056;border-radius:10px;padding:8px}.wide{grid-column:1/-1}@media(max-width:760px){.layout{grid-template-columns:1fr}.wrap{padding:18px 12px}.panel{padding:15px}}
+</style>
+<style>
+dialog{color:#e8eaf5;width:min(480px,calc(100% - 28px));max-height:85vh;overflow:auto}
+dialog::backdrop{background:#080a12aa}
+dialog input{display:block;width:100%;margin-top:8px;padding:10px;background:#202536;color:inherit;border:1px solid #394056;border-radius:10px;font:inherit}
+#memberFields .step{justify-content:space-between;flex-wrap:wrap}
+#memberFields small{color:#aab1ca;font-size:11px}
+</style>
+</head>
+<body>
+<main class="wrap">
+<header class="top"><div><div class="tag">AI CHAT STUDIO / PREVIEW</div><h1>AI 聊天工作室</h1><p>依序協作、重試防護與房間清空</p></div><span class="pill">本機互動模擬</span></header>
+<div class="layout">
+<section class="panel">
+<h2>工作室對話</h2>
+<label class="hint">房間 <select id="room"><option value="a">專案討論</option><option value="b">另一個房間</option></select></label>
+<div class="toolbar"><button id="newRoom">＋ 新增房間</button><button id="renameRoom">編輯房名</button><button id="members">成員與接入設定</button></div>
+<div class="toolbar"><button class="primary" id="start">開始範例任務</button><button id="clear">清空本房</button></div>
+<div class="chat" id="chat" aria-live="polite"></div>
+<p class="hint">此預覽使用模擬回覆，不會連線至任何 AI 服務。</p>
+</section>
+<section class="panel">
+<h2>派工進度</h2><div id="status" class="status"></div><div id="steps"></div>
+<div class="toolbar"><button id="fail">模擬本棒失敗</button><button id="retry">重試本棒</button><button id="skip">跳過本棒</button><button id="stop">停止</button></div>
+<hr class="divider">
+<h2>派送事件</h2><p class="hint">重試或清空後，可送入舊回覆觀察防護。</p>
+<div class="toolbar"><button id="late">模擬遲到回覆</button></div>
+<div id="log" class="log" aria-live="polite"></div>
+</section>
+<section class="panel wide"><h2>如何看成果</h2><p>開始任務後，GPT 先產生方案，Claude 等方案完成才審查，Gemini 接著修改，小米最後整理。可在生成時模擬失敗、重試或清空，再觀察事件紀錄如何拒絕舊回覆。</p><p class="hint">這是派工改動的互動預覽。完整聊天室、辯論、群聊、分工、匯出與成員編輯位於專案的 Hatch 應用程式；此頁不會執行真實模型。</p></section>
+</div>
+</main>
+<dialog id="roomDialog" class="panel">
+  <form id="roomForm">
+    <h2 id="roomDialogTitle">新增房間</h2>
+    <label>房間名稱 <input id="roomName" required maxlength="60" autocomplete="off"></label>
+    <div class="toolbar"><button class="primary" type="submit">儲存</button><button type="button" id="roomCancel">取消</button></div>
+  </form>
+</dialog>
+<dialog id="memberDialog" class="panel">
+  <form id="memberForm">
+    <h2>成員接入設定</h2>
+    <p class="hint">預覽可切換接入方式。實際 API 金鑰與模型名稱須在伺服器安全設定。</p>
+    <div id="memberFields"></div>
+    <div class="toolbar"><button class="primary" type="submit">儲存設定</button><button type="button" id="memberCancel">取消</button></div>
+  </form>
+</dialog>
+<script>
+const spec=[
+  {name:"GPT",task:"提出方案",ms:4500,reply:"建議將任務拆成四步：規劃、審查、修改、交付。"},
+  {name:"Claude",task:"審查方案",ms:2300,reply:"方案缺少失敗時的處理；應加入重試與跳過。"},
+  {name:"Gemini",task:"依審查修改",ms:2300,reply:"已加入每棒狀態、重試與跳過，並保留事件紀錄。"},
+  {name:"小米",task:"整理最終版",ms:1200,reply:"最終方案：依序執行四棒；失敗時由使用者選擇重試或跳過。"}
+];
+const makeRoom=title=>({title,epoch:0,attempt:0,index:0,status:"idle",messages:[],events:[]});
+const rooms={a:makeRoom("專案討論"),b:makeRoom("另一個房間")};
+let channels={GPT:"web",Claude:"web",Gemini:"api","小米":"builtin"};
+let current="a", previous=null;
+const el=id=>document.getElementById(id);
+let roomMode="new";
+function saveSettings(){
+ try{localStorage.setItem("ai-studio-preview-settings-v1",JSON.stringify({rooms:Object.entries(rooms).map(([id,r])=>[id,r.title]),channels,current}))}catch{}
+}
+try{
+ const saved=JSON.parse(localStorage.getItem("ai-studio-preview-settings-v1")||"null");
+ if(saved&&Array.isArray(saved.rooms)){
+   for(const id of Object.keys(rooms))delete rooms[id];
+   for(const [id,title] of saved.rooms)if(typeof id==="string"&&typeof title==="string")rooms[id]=makeRoom(title);
+   if(!Object.keys(rooms).length)rooms.a=makeRoom("專案討論");
+   if(saved.channels)channels={...channels,...saved.channels};
+   current=rooms[saved.current]?saved.current:Object.keys(rooms)[0];
+ }
+}catch{}
+function refreshRooms(){
+ el("room").replaceChildren();
+ for(const [id,r] of Object.entries(rooms)){const o=document.createElement("option");o.value=id;o.textContent=r.title;el("room").append(o)}
+ el("room").value=current;
+}
+function openRoomDialog(mode){
+ roomMode=mode;el("roomDialogTitle").textContent=mode==="new"?"新增房間":"編輯房名";
+ el("roomName").value=mode==="new"?"":rooms[current].title;el("roomDialog").showModal();el("roomName").focus();
+}
+el("newRoom").onclick=()=>openRoomDialog("new");
+el("renameRoom").onclick=()=>openRoomDialog("rename");
+el("roomCancel").onclick=()=>el("roomDialog").close();
+el("roomForm").onsubmit=e=>{
+ e.preventDefault();const title=el("roomName").value.trim();if(!title)return;
+ if(roomMode==="new"){const id="room-"+Date.now()+"-"+Math.random().toString(36).slice(2,7);rooms[id]=makeRoom(title);current=id}
+ else rooms[current].title=title;
+ refreshRooms();saveSettings();el("roomDialog").close();render();
+};
+const channelLabels={web:"網頁中轉",api:"API 直連",builtin:"內建扮演"};
+const envNames={GPT:"OPENAI",Claude:"ANTHROPIC",Gemini:"GEMINI"};
+el("members").onclick=()=>{
+ el("memberFields").replaceChildren();
+ for(const s of spec){
+   const row=document.createElement("div");row.className="step";
+   const label=document.createElement("label");label.textContent=s.name+"　";
+   const select=document.createElement("select");select.dataset.member=s.name;
+   for(const key of Object.keys(channelLabels)){
+     if(s.name==="小米"&&key!=="builtin"||s.name!=="小米"&&key==="builtin")continue;
+     const option=document.createElement("option");option.value=key;option.textContent=channelLabels[key];select.append(option);
+   }
+   select.value=channels[s.name]||"web";label.append(select);row.append(label);
+   if(envNames[s.name]){const hint=document.createElement("small");hint.textContent=envNames[s.name]+"_API_KEY / "+envNames[s.name]+"_MODEL";row.append(hint)}
+   el("memberFields").append(row);
+ }
+ el("memberDialog").showModal();
+};
+el("memberCancel").onclick=()=>el("memberDialog").close();
+el("memberForm").onsubmit=e=>{
+ e.preventDefault();for(const s of el("memberFields").querySelectorAll("select"))channels[s.dataset.member]=s.value;
+ saveSettings();el("memberDialog").close();render();
+};
+function event(r,t){r.events.unshift(new Date().toLocaleTimeString()+"  "+t);r.events=r.events.slice(0,35)}
+function bubble(r,name,body,user=false){r.messages.push({name,body,user})}
+function render(){
+ const r=rooms[current];el("chat").replaceChildren();
+ if(!r.messages.length){const p=document.createElement("p");p.textContent="尚無訊息。按「開始範例任務」查看協作。";el("chat").append(p)}
+ for(const m of r.messages){const box=document.createElement("div");box.className="bubble"+(m.user?" user":"");const n=document.createElement("div");n.className="name";n.textContent=m.name;box.append(n,document.createTextNode(m.body));el("chat").append(box)}
+ el("chat").scrollTop=el("chat").scrollHeight;
+ const labels={idle:"尚未開始",running:"執行中",failed:"等待處理",done:"已完成",stopped:"已停止"};
+ el("status").textContent=labels[r.status];
+ el("steps").replaceChildren();
+ spec.forEach((s,i)=>{const row=document.createElement("div");const done=i<r.index,active=i===r.index&&r.status==="running",failed=i===r.index&&r.status==="failed";row.className="step "+(done?"done":active?"active":failed?"failed":"");const num=document.createElement("span");num.className="num";num.textContent=done?"✓":i+1;const info=document.createElement("div"),name=document.createElement("strong"),sub=document.createElement("small");name.textContent=s.name+" · "+s.task;sub.textContent=(done?"已結束":active?"執行中":failed?"失敗，等待處理":"等待中")+" · "+channelLabels[channels[s.name]];info.append(name,sub);row.append(num,info);el("steps").append(row)});
+ el("log").textContent=r.events.join("\n")||"尚無派送事件";
+ el("start").disabled=r.status==="running"||r.status==="failed";
+ el("fail").disabled=r.status!=="running";el("retry").disabled=r.status!=="failed";el("skip").disabled=r.status!=="failed";el("stop").disabled=!["running","failed"].includes(r.status);el("late").disabled=!previous;
+}
+function accept(ticket){
+ const r=rooms[ticket.room];
+ if(r.epoch!==ticket.epoch||r.attempt!==ticket.attempt||r.index!==ticket.index||r.status!=="running"){
+   event(r,"拒絕過期回覆 · "+spec[ticket.index].name);render();return;
+ }
+ bubble(r,spec[ticket.index].name,spec[ticket.index].reply);event(r,"收到成果 · "+spec[ticket.index].name);
+ r.index++;if(r.index===spec.length){r.status="done";event(r,"全部完成");render()}else dispatch(ticket.room);
+}
+function dispatch(room){
+ const r=rooms[room];r.status="running";r.attempt++;
+ const ticket={room,epoch:r.epoch,attempt:r.attempt,index:r.index};r.ticket=ticket;
+ event(r,"派送 #"+ticket.attempt+" · "+spec[r.index].name);render();
+ setTimeout(()=>accept(ticket),spec[ticket.index].ms);
+}
+el("room").onchange=e=>{current=e.target.value;saveSettings();render()};
+el("start").onclick=()=>{const r=rooms[current];r.epoch++;r.index=0;r.status="running";bubble(r,"爸爸","請規劃、審查並修改工作室的派工設計。",true);dispatch(current)};
+el("fail").onclick=()=>{const r=rooms[current];previous=r.ticket;r.status="failed";event(r,"本棒模擬失敗");render()};
+el("retry").onclick=()=>{dispatch(current)};
+el("skip").onclick=()=>{const r=rooms[current];event(r,"跳過 · "+spec[r.index].name);r.index++;if(r.index>=spec.length){r.status="done";render()}else dispatch(current)};
+el("stop").onclick=()=>{const r=rooms[current];previous=r.ticket;r.status="stopped";r.epoch++;event(r,"停止派工");render()};
+el("clear").onclick=()=>{const r=rooms[current];previous=r.ticket||previous;r.epoch++;r.index=0;r.status="idle";r.messages=[];event(r,"清空本房，舊世代失效");render()};
+el("late").onclick=()=>{if(previous)accept(previous)};
+refreshRooms();render();
+</script>
+</body>
+</html>

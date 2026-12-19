@@ -1,0 +1,5 @@
+﻿# Local preview dependencies
+node_modules/
+preview-runtime/node_modules/
+preview-runtime/*.sqlite*
+
