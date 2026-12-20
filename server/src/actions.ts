@@ -1008,12 +1008,12 @@ async function dispatchRelay(
           .where(and(eq(schema.messages.id, message.id), eq(schema.messages.authorKind, "relay"), eq(schema.messages.relayAttempts, attempts), eq(schema.messages.relayStatus, "dispatched")))
           .returning();
         if (!done) return "failed";
-        // 限流自動換模型成功：保存新模型，下次直接用可用的那個
+        // 自動換模型成功（限流/下架/上游錯誤）：保存新模型，下次直接用可用的那個
         if (reply.model !== reply.previousModel) await persistApiModel(ctx, member, reply.model);
         await clearFreshChatPending(ctx, member.id);
         await logRelayEvent(ctx, done, "已取回回覆",
           reply.model !== reply.previousModel
-            ? `伺服器 API 直連；原模型 ${reply.previousModel} 限流，自動換 ${reply.model}`
+            ? `伺服器 API 直連；原模型 ${reply.previousModel} 回 HTTP ${reply.switchedFromStatus}，自動換 ${reply.model}`
             : "伺服器 API 直連");
         await touchRoom(ctx, done.roomId);
         notifyClients(ctx);
@@ -1209,7 +1209,7 @@ async function performTurn(
       await ensureApiModel(ctx, member);
       const reply = await directReply(member.id, member.name, prompt);
       const body = reply.text;
-      // 限流自動換模型成功：保存新模型，下次直接用可用的那個
+      // 自動換模型成功（限流/下架/上游錯誤）：保存新模型，下次直接用可用的那個
       if (reply.model !== reply.previousModel) await persistApiModel(ctx, member, reply.model);
       if (!await stillCurrent()) return { ok: false, message: null, error: "工作已停止，本次回覆已捨棄" };
       if (epoch !== await getMeta(ctx, "room_epoch:" + room.id)) return { ok: false, message: null, error: "房間已清空" };
@@ -1218,7 +1218,7 @@ async function performTurn(
       await clearFreshChatPending(ctx, member.id);
       await logRelayEvent(ctx, msg, "已取回回覆",
         reply.model !== reply.previousModel
-          ? `伺服器 API 直連；原模型 ${reply.previousModel} 限流，自動換 ${reply.model}`
+          ? `伺服器 API 直連；原模型 ${reply.previousModel} 回 HTTP ${reply.switchedFromStatus}，自動換 ${reply.model}`
           : "伺服器 API 直連");
       await touchRoom(ctx, room.id); notifyClients(ctx);
       return { ok: true, message: msg, error: null };

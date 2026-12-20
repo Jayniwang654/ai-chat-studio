@@ -100,7 +100,9 @@ async function callProvider(
   return text.trim();
 }
 
-export type DirectReplyResult = { text: string; model: string; previousModel: string };
+// switchedFromStatus：觸發換模型的首呼叫狀態碼（沒換模型為 null），
+// actions 寫中轉事件時如實標示，不把 404/503 說成限流。
+export type DirectReplyResult = { text: string; model: string; previousModel: string; switchedFromStatus: number | null };
 
 // 伺服器直接 fetch 固定供應商端點。免費模型限流（429）或下架（404）時
 // 爸爸不用自己換模型：自動從供應商清單挑下一個模型重試（至少試 3 個
@@ -117,10 +119,13 @@ export async function directReply(memberId: number, name: string, prompt: string
   }
   try {
     const text = await callProvider(provider, key, model, prompt);
-    return { text, model, previousModel: model };
+    return { text, model, previousModel: model, switchedFromStatus: null };
   } catch (error) {
     if (!(error instanceof ProviderHttpError) || !FALLBACK_STATUSES.has(error.status)) throw error;
     const firstStatus = error.status;
+    // 每次嘗試（首呼叫＋每個備援）的狀態碼都記下來：最終訊息如實彙總，
+    // 混合 429/404/503 不能誤報成「全部都回 429 限流」。
+    const attemptStatuses: number[] = [firstStatus];
     let candidates: string[] = [];
     try {
       const ids = await listModels(provider, key);
@@ -138,28 +143,62 @@ export async function directReply(memberId: number, name: string, prompt: string
     }
     candidates = candidates.slice(0, 4);
     let tried = 0;
-    let lastStatus = firstStatus;
     for (const candidate of candidates) {
       tried += 1;
       try {
         const text = await callProvider(provider, key, candidate, prompt, 2048, 60_000);
-        return { text, model: candidate, previousModel: model };
+        return { text, model: candidate, previousModel: model, switchedFromStatus: firstStatus };
       } catch (fallbackError) {
         if (fallbackError instanceof ProviderHttpError && FALLBACK_STATUSES.has(fallbackError.status)) {
-          lastStatus = fallbackError.status;
+          attemptStatuses.push(fallbackError.status);
           continue;
         }
-        throw fallbackError;
+        // 備援途中遇到換模型救不了的錯誤（401/403 key 問題、402 額度
+        // 不足、其他非 FALLBACK 狀態或連線失敗）：立即停止換模型（行為
+        // 不變），但訊息要保留完整嘗試紀錄，不能只剩最後一個錯誤、
+        // 把先前的 429/404 吞掉。
+        const free = model.endsWith(":free") || provider === "openrouter";
+        if (fallbackError instanceof ProviderHttpError) {
+          attemptStatuses.push(fallbackError.status);
+          const reason = fallbackError.status === 401 || fallbackError.status === 403
+            ? "key 可能無效或已失效，請到成員設定重新貼上 key"
+            : fallbackError.status === 402
+              ? "額度不足"
+              : "換模型也救不了，稍後再試，或到成員設定換模型";
+          throw new Error(
+            `已自動換 ${tried} 個${free ? "免費" : ""}模型重試（HTTP ${attemptStatuses.join("、")}），` +
+            `遇到 HTTP ${fallbackError.status} 已停止換模型：${reason}`,
+          );
+        }
+        throw new Error(
+          `已自動換 ${tried} 個${free ? "免費" : ""}模型重試（先前嘗試 HTTP ${attemptStatuses.join("、")}）後失敗：` +
+          (fallbackError instanceof Error ? fallbackError.message : "API 呼叫失敗"),
+        );
       }
     }
-    if (lastStatus === 429 || firstStatus === 429) {
+    const free = model.endsWith(":free") || provider === "openrouter";
+    const statusList = attemptStatuses.join("、");
+    if (attemptStatuses.every((status) => status === 429)) {
+      // 全部嘗試真的都回 429，才可以說「都回 429 限流」
       throw new Error(
-        model.endsWith(":free") || provider === "openrouter"
-          ? `免費模型限流中：已自動換 ${tried} 個免費模型重試都回 429（不是 key 錯，是免費額度/上游塞車），稍後再試，或到成員設定換模型`
-          : `API 限流中（HTTP 429）：已自動換 ${tried} 個模型重試仍被限流，稍後再試`,
+        free
+          ? tried > 0
+            ? `免費模型限流中：已自動換 ${tried} 個免費模型重試都回 429（不是 key 錯，是免費額度/上游塞車），稍後再試，或到成員設定換模型`
+            : "免費模型限流中（HTTP 429，不是 key 錯，是免費額度/上游塞車），稍後再試，或到成員設定換模型"
+          : tried > 0
+            ? `API 限流中（HTTP 429）：已自動換 ${tried} 個模型重試仍被限流，稍後再試`
+            : "API 限流中（HTTP 429），稍後再試",
       );
     }
-    throw new Error(`API 回傳 HTTP ${lastStatus}：已自動換 ${tried} 個模型重試仍失敗，請稍後再試或到成員設定換模型`);
+    // 混合錯誤（如 429→404→503）或全非 429：逐一列出實際狀態碼，
+    // 不誤報成全部限流；走到這裡的都是 FALLBACK 狀態，不是 key 的問題
+    // （401/403/402 在首呼叫或備援途中就已停手並附完整嘗試紀錄拋出）。
+    const hasRateLimit = attemptStatuses.includes(429);
+    throw new Error(
+      tried > 0
+        ? `已自動換 ${tried} 個${free ? "免費" : ""}模型重試仍失敗（HTTP ${statusList}）：${hasRateLimit ? "含限流（429）與上游/模型問題" : "上游/模型問題"}，不是 key 錯，稍後再試，或到成員設定換模型`
+        : `API 回傳 HTTP ${firstStatus}：上游/模型問題，不是 key 錯，稍後再試，或到成員設定換模型`,
+    );
   }
 }
 
