@@ -100,3 +100,41 @@
 - 使用者回報：群聊有障礙。證據（聊天內容）：爸爸說「你們自己隨便聊一下天吧，10分鐘」，外部成員回「無重大問題」/「不屬於我的執行範圍故不參與」，之後小米連講三則自言自語；爸爸打「群聊」，只有小米回、其他人根本沒被派送。
 - 根源四個：(1) 群聊句式（群聊/你們聊天/隨便聊）未被認作全員參與；(2) 全員輪次平行快照互看不到本輪回覆，無法接話，且只跑一輪；(3) 閒聊提示詞帶工作人設（審查/執行），外部成員用角色拒聊或回審查句；(4) 整合收尾併發競態（meta 先讀後寫擋不住同時到齊的回覆），小米連講三則整合，且群聊本不該整合獨講。
 - 修法：伺服器群聊引擎（meta `groupchat:<roomId>`，比照辯論逐棒推進）：群聊句式觸發全員（扣明說不參加者）、依序接話（後一位提示詞帶前面剛說的）、多回合（「聊N回合」照打、「聊N分鐘」約4分鐘換一回合、預設2回合，上限5）、失敗停下明示可重新送出/跳過/停止、跑滿後系統訊息如實列參與與未參與者；群聊列 UI 與「停止群聊」句式。閒聊/群聊提示詞不帶工作人設、明說放下角色必須參與、禁止無重大問題與結論/理由格式；群聊不登記整合，整合加程序內 in-flight 防重入（整合期間再觸發排隊補跑）。「群聊有障礙」抱怨句不誤觸發。
+
+## 電腦版一直開門中（2026-12-19 修復）
+- 使用者回報：用電腦聊天時還是會一直「工作室開門中」。舊快照修法三個洞：(1) 快照房間與記住的房間不同就整份丟棄，整頁空白等載入；(2) 快照只存 localStorage 且存 150 則全文（中轉卡提示詞全文最佔容量），常超出容量無聲存檔失敗，電腦瀏覽器擋第三方 localStorage 時也完全沒快照；(3) `getState` 等逾時掃描與待整合批次（小米推理，好幾秒）跑完才回，重載時開門畫面停很久。
+- 修法：快照任何房間都先顯示、背景換正確房間（期間不覆寫記住的房間/草稿）；快照瘦身（80 則、中轉提示詞截 600 字、長訊息截 2500 字）後同時存 localStorage＋sessionStorage，另留模組層記憶體畫面供 React 重掛；`getState` 的掃描與整合改背景跑（防重入＋排隊補跑），跑完 notifyClients 補畫面。掛載紀錄加 source（memory/snapshot/none）供日後對照。
+
+## 合併 Codex 版＋手填 key 直連（2026-12-20）
+- 背景：爸爸請 Codex 改善工作室並上傳 GitHub repo Jayniwang654/ai-chat-studio（commit f61a892「精簡 AI 協作流程並完善本機預覽」），小米審查後爸爸選擇「合併修正後更新，改用 Codex 的手填 key 直連」。
+- 收 Codex 改善：伺服器依序派工引擎（advanceSequence/resumeSequence/租約、controlSequence 重試/跳過/停止）、中轉回報 attempt 防過期、清空世代保護（room_epoch）、歷史分頁（loadMessagesBefore）＋匯出分頁（exportRoomPage）、一鍵流程強化（analyze/research/plan 階段、AI 擬稿 draftWorkflowStage(s)、提案編輯、stopWorkflow）、群聊意圖模組（group-chat-intent）、辯論設定面板。排除 preview.html、preview-runtime/、.gitignore 等本機預覽檔案；清掉檔案 BOM。schema 與既有 migration 未動（僅新增 0017 更新 access_note 文字），聊天/成員資料保留。
+- 保留本機「工作室開門中」閃爍修復（Codex 舊版底弄丟的）：快照 sessionStorage+localStorage 雙存、快照瘦身（80 則/截短）、模組層記憶體畫面、快照房間不符照樣先顯示（切房間擋板豁免快照期間）、掛載來源紀錄（成員名單底部）、伺服器 getState 背景維護 runStateMaintenance（逾時掃描+整合+派工續跑不擋載入，不 await refreshHousekeeping/resumeSequence）。
+- API 直連改 Codex 手填 key（credentials.ts/providers.ts）：成員設定填供應商+模型+key，伺服器直接 fetch 供應商固定端點；key 只存伺服器程序記憶體、不寫資料庫、重啟需重填（介面與未填 key 提示明示，狀態燈顯示「未填 key」），模型名/供應商存 meta api_config。環境變數備援已移除（伺服器驗證不准讀 process）。API 中轉卡重送也走伺服器 directReply，不再派小米 agent 拿 key；spawnAgentRelay 只負責網頁中轉。實測（沙盒）：未填 key 回清楚提示；填假 key+gemini-2.5-flash 後 runTurn/retryRelay 回「API 回傳 HTTP 400」——伺服器對外 fetch 可行、已連到 Google 端點被拒，真 key 需爸爸在成員設定填入。
+- 稱謂改回「爸爸」（作者名、人設、提示詞、歡迎訊息）；清空開新聊天標記改回全域 fresh_chat_pending:<memberId>（清任一房、所有外部 AI 下次首送開新聊天），不用 Codex 依房間標記。
+- 規則不退步：成員維持小米/GPT/Claude/Gemini/Groq（不加回 Grok/千問/豆包/DeepSeek）、預設只有小米回、提到其他 AI 由小米判斷邀請、點名平行送出、草稿即打即存、一鍵流程先填任務才規劃（移除 Codex 輸入框有字就直接規劃的分支）。
+
+## Key 長期保存＋模型自動偵測（2026-12-20）
+- 爸爸回報：key 不要每次編輯重填、模型應由小米偵測填好；截圖 Groq 模型 openai/gpt-oss-120b 已填、key 欄有圓點卻警告未填且存不了。
+- 儲存 bug 根源：saveMember 的 apiConfig.model 驗證 regex 不允許斜線，openai/gpt-oss-120b 被擋，錯誤訊息又只顯示在面板後面的通知；警告則是因尚未儲存成功、apiKeyConfigured 仍為 false。修法：模型名允許斜線/冒號（providers 直連檢查同步），儲存成功/失敗訊息顯示在編輯面板內，key 欄已輸入時不再顯示未填警告。
+- Key 長期保存（爸爸明確要求，取代只存記憶體）：key 與供應商/模型存工作室資料庫 meta api_config:<id>，loadMembers 還原到程序快取；key 留空＝保留原 key，只有輸入新 key 或勾清除才變更；永不回傳前端明文（只給 apiKeyConfigured）、不進聊天訊息/匯出檔。介面誠實說明保存方式與風險（能存取工作室資料庫者能讀到，建議免費 key）。
+- 模型自動偵測：填新 key 或模型空白儲存時，伺服器查供應商 models API（Gemini/Groq/OpenAI/Anthropic 固定端點）挑最強聊天模型（Groq 優先 openai/gpt-oss-120b、Gemini 優先 gemini-2.5-flash 或更新 flash/pro，排除語音/防護/嵌入類）；編輯畫面有「自動偵測」鈕與目前模型顯示，偵測失敗寫明原因（HTTP 狀態）才手填，不擋儲存。直連前模型空白也會自動偵測並保存。
+
+## 派送原子認領＋OpenRouter＋捲動不硬拉（2026-12-20）
+- 背景：爸爸問辯論流暢度、要小米判斷結論是否修繕、新增成員供應商沒有 OpenRouter、滑上去看舊訊息被新訊息強制拉到底。小米判斷只採辯論結論的「派送競爭條件修正」，不拆 actions.ts、不清版控。
+- A 原子認領：`dispatchRelay` 認領改條件更新（id＋authorKind=relay＋relayAttempts 一致＋relayStatus in queued/pending）＋returning，認領失敗直接返回目前狀態不派送；依序輪次（非平行網頁中轉）先拿同房間派送租約 `relay_dispatch_lock:<roomId>`（meta 條件寫入、60 秒過期接手）再做 busy 檢查與認領，關掉同房間兩張 queued 卡同時派送的窗口；排隊標記、提示詞重組寫入、失敗標記全改條件更新不覆蓋別人狀態。平行送出與 API 直連不拿租約、行為不變。`runStateMaintenance` 背景補派排隊卡，租約持有者掛掉也不卡死。
+- B OpenRouter：供應商清單加 openrouter（https://openrouter.ai/api/v1，OpenAI 相容 chat completions＋models 偵測），key 長期保存同其他供應商；模型偵測以 models API 實際清單評分、優先 :free 免費模型（家族強度＋參數量、~ 別名與小模型扣分），無免費才用付費備援順序。爸爸已新增的 OpenRouter 成員（原被迫選 openai、無 key 無模型）開編輯時自動選好 OpenRouter，填 key 儲存即可。自訂 OpenAI 相容端點（自填 base URL）不加：任意 URL 讓伺服器 fetch 有 SSRF 風險（打內網/雲端 metadata），端點維持固定清單，要接新供應商加進清單。
+- C 捲動：貼底門檻 140px 降為 96px；新訊息決策改 layout effect 依尾巴訊息 id 判斷——切房間/初次載入/爸爸自己送的/本來貼底才捲到底，往上翻看時位置不動、累計未讀並顯示「有新訊息 ↓」按鈕（點了平滑捲底、自己捲回底部自動清）；中轉卡變正式回覆也算新內容；思考中指示與狀態刷新不拉畫面。
+
+## OpenRouter 429 自動換模型（2026-12-20）
+- 爸爸實測 OpenRouter 成員回「API 回傳 HTTP 429」：自動偵測挑的 z-ai/glm-5.3:free 是熱門免費模型，上游限流，不是 key 錯。
+- directReply 改為：429/404/400/502/503 時自動從供應商 models 清單依強弱排名換下一個模型重試（最多 4 個備援，免費模型只換免費、不默默改付費），成功回傳實際模型，actions 保存為成員新模型（meta api_config）並在中轉事件註明原模型限流自動換；全部備援都 429 才失敗，訊息寫明「免費模型限流中…不是 key 錯，稍後再試或換模型」。401/403 訊息註明 key 可能無效。OpenRouter 包在 200 的 error 欄位也照狀態碼處理。
+- 自動偵測（OpenRouter）改為實際 ping 前 3 名候選（極小請求），挑第一個真的能用的定案；ping 遇 401/403 如實報 key 問題，全限流則先定案第一名靠直連自動換模型兜底。
+
+## 座位選擇保持（2026-12-20）
+- 爸爸回報：每次發言後 AI 成員選項都跳回小米，要保持上次選的。根源：送出完成後寫死 `setSelected([host])`（舊規則「本輪指定只用一次」）。
+- 修法：拿掉送出後重置，選誰就連續送誰，直到爸爸自己改選；@點名/全體只影響該則、不改座位選擇。選擇本來就分房間存 localStorage（roomSelections），重載/切房間/背景刷新都記住；只有選的那位被移除/停用才退回小米並跳提示。本輪標籤與輸入框 placeholder 改顯示目前選的對象。
+
+## 訊息依實際傳達順序排序（2026-12-20）
+- 爸爸回報：GPT/Claude 中轉最慢，但訊息排在最上面（卡片建立最早、回覆最晚到）。要求以實際傳達給他的順序排序。
+- 修法：messages 加 `delivered_at`（migration 0018），回覆到達（submitRelayReply/API 直連填回）與失敗定案時寫入，重送/排隊清回 null；舊訊息以 relay_events「已取回回覆/中轉失敗」事件時間回填，無事件者以 created_at 計。排序鍵（等待旗標, coalesce(delivered_at, created_at), id）：已到達誰先回誰在上，等待中的中轉卡一律排最底部等待區，到達時移到底部到達位置。辯論/群聊依序接棒到達順序=發言順序，不亂；平行點名誰先回誰先排。
+- loadMessages（最新 300）、loadMessagesBefore、exportRoomPage 全改傳達順序，分頁游標改（等待旗標, 傳達時間, id）三元組嚴格比較，同毫秒不漏不重。前端合併歷史後用同一 comparator 排序，顯示時間改傳達時間；未讀/捲動判斷改以「新到達 id」為準（慢回覆 id 小但到達晚也算新訊息，載入較早紀錄不誤算）。

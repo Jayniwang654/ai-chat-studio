@@ -1,4 +1,4 @@
-﻿import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OneScreen, SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -34,6 +34,22 @@ type Room = State["rooms"][number];
 type Message = State["messages"][number];
 type RelayEvent = State["relayEvents"][number];
 type Mode = "discuss" | "debate" | "split" | "race";
+
+// 聊天排序以實際傳達順序為準：已到達依 deliveredAt（舊快照/舊訊息
+// 以 createdAt 計），等待中的中轉卡排最底部。跟伺服器 loadMessages
+// 同一套規則，合併歷史分頁後順序不亂。
+type MessageCursor = { pending: boolean; key: number; id: number };
+const isPendingRelay = (m: Message) =>
+  m.authorKind === "relay" && ["queued", "dispatched", "sent", "agent", "api", "pending"].includes(m.relayStatus ?? "");
+const cursorOf = (m: Message): MessageCursor => ({
+  pending: isPendingRelay(m),
+  key: new Date(m.deliveredAt ?? m.createdAt).getTime(),
+  id: m.id,
+});
+const byDelivered = (a: Message, b: Message) => {
+  const ca = cursorOf(a), cb = cursorOf(b);
+  return Number(ca.pending) - Number(cb.pending) || ca.key - cb.key || ca.id - cb.id;
+};
 
 const MODES: Array<{ id: Mode; label: string; hint: string; icon: ReactNode }> = [
   {
@@ -142,14 +158,24 @@ function updateComposerStore(mutator: (store: ComposerStore) => void): void {
 // 部署）時先用快照立刻顯示舊畫面，背景再抓最新資料即時更新——像一般聊天
 // 軟體一樣，新訊息直接出現在畫面上，不閃「工作室開門中」。開門中只在
 // 從來沒開過、沒有快照時出現一次。
+// 電腦版仍一直閃開門中（2026-12-19 爸爸回報）後加強三處，合併 Codex 版時
+// 必須保留（Codex 是舊版底、沒有這三處）：
+// (1) 快照同時存 localStorage 與 sessionStorage——電腦瀏覽器若擋第三方
+//     localStorage 或關閉即清，sessionStorage 在同一分頁重載時還在；
+// (2) 快照先瘦身再存（中轉卡的提示詞全文最佔容量，舊版 150 則全文常
+//     超出容量、存檔無聲失敗，下次重載就沒快照可用）；
+// (3) 模組層記憶體留一份最後畫面，React 樹重掛（非整頁重載）也直接顯示。
 const STATE_SNAPSHOT_KEY = "ai-studio-state-snapshot-v1";
+const MOUNT_LOG_KEY = "ai-studio-mounts-v1";
 
 type StateSnapshot = { savedAt: number; roomId: number | null; data: State };
 
-function loadStateSnapshot(): StateSnapshot | null {
+// 最後一次成功載入的畫面（模組層）：App 重掛時直接拿來顯示，不等網路。
+let lastKnownState: State | null = null;
+
+function parseStateSnapshot(raw: string | null): StateSnapshot | null {
+  if (!raw) return null;
   try {
-    const raw = window.localStorage.getItem(STATE_SNAPSHOT_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StateSnapshot>;
     const data = parsed.data;
     if (
@@ -171,34 +197,99 @@ function loadStateSnapshot(): StateSnapshot | null {
   }
 }
 
-function saveStateSnapshot(data: State): void {
-  const write = (messages: State["messages"]) => {
-    const snapshot: StateSnapshot = {
-      savedAt: Date.now(),
-      roomId: data.activeRoom?.id ?? null,
-      data: { ...data, messages, relayEvents: (data.relayEvents ?? []).slice(-60) },
-    };
-    window.localStorage.setItem(STATE_SNAPSHOT_KEY, JSON.stringify(snapshot));
-  };
+function loadStateSnapshot(): StateSnapshot | null {
+  let fromLocal: StateSnapshot | null = null;
+  let fromSession: StateSnapshot | null = null;
   try {
-    write(data.messages.slice(-150));
+    fromLocal = parseStateSnapshot(window.localStorage.getItem(STATE_SNAPSHOT_KEY));
   } catch {
-    // 超出本機容量就只留最近 60 則、截短長訊息，至少畫面先出來。
-    try {
-      write(
-        data.messages.slice(-60).map((m) =>
-          m.body.length > 2000 ? { ...m, body: `${m.body.slice(0, 2000)}…` } : m,
-        ),
-      );
-    } catch {
-      // 存不了就退回原本的載入畫面，不擋使用。
-    }
+    // localStorage 被擋就看 sessionStorage
+  }
+  try {
+    fromSession = parseStateSnapshot(window.sessionStorage.getItem(STATE_SNAPSHOT_KEY));
+  } catch {
+    // 兩邊都不可用就退回載入畫面
+  }
+  if (fromLocal && fromSession) {
+    return fromLocal.savedAt >= fromSession.savedAt ? fromLocal : fromSession;
+  }
+  return fromLocal ?? fromSession;
+}
+
+// 快照只負責「畫面先出來」，背景抓到的最新資料馬上取代它，所以存檔前
+// 先瘦身：最近 80 則、中轉提示詞截短、長訊息截短，確保存得進去。
+function shrinkForSnapshot(data: State): State {
+  return {
+    ...data,
+    messages: data.messages.slice(-80).map((m) => {
+      const limit = m.authorKind === "relay" ? 600 : 2500;
+      return m.body.length > limit ? { ...m, body: `${m.body.slice(0, limit)}…` } : m;
+    }),
+    relayEvents: (data.relayEvents ?? []).slice(-30),
+  };
+}
+
+function saveStateSnapshot(data: State): void {
+  lastKnownState = data;
+  const snapshot: StateSnapshot = {
+    savedAt: Date.now(),
+    roomId: data.activeRoom?.id ?? null,
+    data: shrinkForSnapshot(data),
+  };
+  const raw = JSON.stringify(snapshot);
+  try {
+    window.localStorage.setItem(STATE_SNAPSHOT_KEY, raw);
+  } catch {
+    // 存不了 localStorage 還有 sessionStorage 與記憶體那份
+  }
+  try {
+    window.sessionStorage.setItem(STATE_SNAPSHOT_KEY, raw);
+  } catch {
+    // 忽略
   }
 }
 
 function clearStateSnapshot(): void {
+  lastKnownState = null;
   try {
     window.localStorage.removeItem(STATE_SNAPSHOT_KEY);
+  } catch {
+    // 忽略
+  }
+  try {
+    window.sessionStorage.removeItem(STATE_SNAPSHOT_KEY);
+  } catch {
+    // 忽略
+  }
+}
+
+// 掛載紀錄：下次再閃爍可對照是重掛還是背景刷新（成員名單底部可看）。
+// source 記錄這次開啟畫面從哪來：memory=記憶體、snapshot=本機快照、
+// none=沒有快照（會看到開門中）。
+type MountEntry = { at: number; hadSnapshot: boolean; source?: string };
+
+function loadMountLog(): MountEntry[] {
+  try {
+    const raw = window.localStorage.getItem(MOUNT_LOG_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e): e is MountEntry =>
+        Boolean(e) && typeof (e as MountEntry).at === "number",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function recordMount(source: "memory" | "snapshot" | "none"): void {
+  try {
+    const log = [
+      ...loadMountLog(),
+      { at: Date.now(), hadSnapshot: source !== "none", source },
+    ].slice(-20);
+    window.localStorage.setItem(MOUNT_LOG_KEY, JSON.stringify(log));
   } catch {
     // 忽略
   }
@@ -225,6 +316,10 @@ function statusOf(m: Member): { label: string; className: string; dot: string } 
     return { label: "已接入", className: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400", dot: "bg-emerald-500" };
   }
   const via = channel === "api" ? "API 直連" : "網頁中轉";
+  // key 長期保存在伺服器資料庫：沒填就明說，不假裝已接入。
+  if (channel === "api" && m.apiKeyConfigured === false) {
+    return { label: "API 直連 · 未填 key", className: "bg-amber-500/15 text-amber-700 dark:text-amber-400", dot: "bg-amber-500" };
+  }
   const health = m.health?.state ?? "unknown";
   if (health === "pending") {
     return { label: `${via} · 派送中`, className: "bg-amber-500/15 text-amber-700 dark:text-amber-400", dot: "bg-amber-500" };
@@ -562,10 +657,12 @@ type MemberDraft = {
 type ApiProvider = NonNullable<Member["apiProvider"]>;
 const providerLabels: Record<ApiProvider, string> = {
   openai: "OpenAI / GPT", anthropic: "Anthropic / Claude", gemini: "Google / Gemini", groq: "Groq",
+  openrouter: "OpenRouter（多家模型）",
 };
 function inferProvider(name: string): ApiProvider {
   const n = name.trim().toLowerCase();
-  return n === "claude" ? "anthropic" : n === "gemini" ? "gemini" : n === "groq" ? "groq" : "openai";
+  return n === "claude" ? "anthropic" : n === "gemini" ? "gemini" : n === "groq" ? "groq"
+    : n.replace(/\s+/g, "") === "openrouter" ? "openrouter" : "openai";
 }
 
 function MemberPanel({
@@ -585,35 +682,84 @@ function MemberPanel({
   const [model, setModel] = useState("");
   const [clearKey, setClearKey] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [hasTypedKey, setHasTypedKey] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [detecting, setDetecting] = useState(false);
   const apiKeyRef = useRef<HTMLInputElement>(null);
   const openDraft = (next: MemberDraft, member?: Member) => {
-    setProvider(member?.apiProvider ?? null);
+    const inferred = inferProvider(next.name);
+    setProvider(
+      member && member.apiProvider === "openai" && !member.apiModel && inferred !== "openai"
+        ? inferred
+        : member?.apiProvider ?? null,
+    );
     setModel(member?.apiModel ?? "");
     setClearKey(member?.apiKeyDisabled ?? false);
+    setHasTypedKey(false);
+    setSaveMessage(null);
     setConfirmDelete(false);
     setDraft(next);
   };
   const closeDraft = () => {
     if (apiKeyRef.current) apiKeyRef.current.value = "";
+    setHasTypedKey(false);
+    setSaveMessage(null);
     setDraft(null);
   };
   const saveDraft = async () => {
     if (!draft || savingDraft) return;
     setSavingDraft(true);
+    setSaveMessage(null);
     try {
       const key = apiKeyRef.current?.value.trim();
-      await api.saveMember({
+      const result = await api.saveMember({
         ...draft,
         ...(draft.channel === "api" ? {
           apiConfig: { provider: provider ?? inferProvider(draft.name), model: model.trim(), ...(key ? { key } : {}), clearKey },
         } : {}),
       });
-      closeDraft();
       onChanged();
-    } catch {
-      onNotice("儲存成員失敗，請確認模型名稱與欄位。");
+      if (draft.channel === "api") {
+        // 留在編輯畫面給明確結果：key 已長期保存、模型自動偵測到哪個。
+        if (apiKeyRef.current) apiKeyRef.current.value = "";
+        setHasTypedKey(false);
+        setModel(result.member.apiModel);
+        setDraft({ ...draft, id: result.member.id });
+        setSaveMessage({ kind: "ok", text: result.notice ?? "已儲存" });
+      } else {
+        closeDraft();
+        onNotice(result.notice ?? "已儲存");
+      }
+    } catch (error) {
+      setSaveMessage({
+        kind: "error",
+        text: `儲存失敗：${error instanceof Error ? error.message : "請檢查欄位再試"}`,
+      });
     } finally {
       setSavingDraft(false);
+    }
+  };
+  const detectModel = async () => {
+    if (!draft || detecting) return;
+    setDetecting(true);
+    setSaveMessage(null);
+    try {
+      const key = apiKeyRef.current?.value.trim();
+      const result = await api.detectMemberModel({
+        memberId: draft.id,
+        provider: provider ?? inferProvider(draft.name),
+        ...(key ? { key } : {}),
+      });
+      if (result.model) {
+        setModel(result.model);
+        setSaveMessage({ kind: "ok", text: `已自動偵測模型：${result.model}，按儲存成員保存` });
+      } else {
+        setSaveMessage({ kind: "error", text: `模型偵測失敗：${result.error ?? "原因不明"}，可手填模型名` });
+      }
+    } catch (error) {
+      setSaveMessage({ kind: "error", text: `模型偵測失敗：${error instanceof Error ? error.message : "請稍後再試"}` });
+    } finally {
+      setDetecting(false);
     }
   };
   const save = useMutation({
@@ -643,6 +789,11 @@ function MemberPanel({
 
   if (draft) {
     const savedMember = draft.id ? members.find(m => m.id === draft.id) : undefined;
+    // 切換供應商時原 key 不沿用（不能把一家 key 送去另一家）：介面要明說
+    // 需重貼，不能還顯示「已長期保存不用重填」誤導爸爸直接儲存把 key 弄丟。
+    const providerChanged = Boolean(
+      savedMember?.apiProvider && provider && provider !== savedMember.apiProvider,
+    );
     const set = (patch: Partial<MemberDraft>) => setDraft({ ...draft, ...patch });
     return (
       <Sheet title={draft.id ? `編輯成員 · ${draft.name}` : "新增成員"} onClose={closeDraft}>
@@ -708,7 +859,7 @@ function MemberPanel({
                           channel === "builtin"
                             ? "內建扮演 · Muse 推理（非該品牌本人）"
                             : channel === "api"
-                              ? "API 直連 · 小米以 key 呼叫"
+                              ? "API 直連 · 手填 key 直連"
                               : "網頁中轉 · 小米主動中轉",
                       })
                     }
@@ -721,7 +872,7 @@ function MemberPanel({
           </div>
           <p className="text-xs leading-relaxed text-[var(--dim)]">
             {draft.channel === "api"
-              ? "填入供應商、模型名稱與 API 金鑰。"
+              ? "貼上 API key 儲存一次就長期保存，模型會自動偵測，不用自己記模型名；之後編輯其他欄位不用重填 key。"
               : draft.channel === "web"
                 ? "網頁中轉：被點名時小米開雲端瀏覽器的網頁版主動中轉，不用手動複製貼上。狀態燈依上次實際中轉結果顯示；沒驗證過就標未驗證，不宣稱已登入。"
                 : "內建扮演：由 Muse 推理依人設發言，會誠實標示不是該品牌本人。"}
@@ -732,35 +883,70 @@ function MemberPanel({
                 API 供應商
                 <select value={provider ?? inferProvider(draft.name)} onChange={(e) => {
                   setProvider(e.target.value as ApiProvider); setModel(""); setClearKey(false);
+                  setHasTypedKey(false); setSaveMessage(null);
                   if (apiKeyRef.current) apiKeyRef.current.value = "";
                 }} className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
                   {Object.entries(providerLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>
               </label>
-              <label className="block text-sm font-medium">
-                模型名稱
-                <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="輸入供應商提供的模型 ID"
-                  className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
-              </label>
+              <p className="text-xs leading-relaxed text-[var(--dim)]">
+                供應商端點是固定清單，不開放自填網址（任意網址會讓伺服器被拿去打內網）；想接清單外的供應商跟小米說，加進清單即可，OpenRouter 已能接多家模型。
+              </p>
+              {(provider ?? inferProvider(draft.name)) === "openrouter" && (
+                <p className="text-xs leading-relaxed text-[var(--dim)]">
+                  OpenRouter 一把 key 可用多家模型；自動偵測會實際試用、優先挑能用的免費（:free）模型，不花錢。免費模型限流（429）時會自動換下一個免費模型重試，不用自己換。
+                </p>
+              )}
+              <div className="block text-sm font-medium">
+                模型名稱（自動偵測）
+                <div className="mt-1 flex gap-2">
+                  <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="留空，儲存時自動偵測最強聊天模型"
+                    aria-label="模型名稱"
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
+                  <button type="button" disabled={detecting} onClick={() => void detectModel()}
+                    className="shrink-0 rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-sm font-bold disabled:opacity-40">
+                    {detecting ? "偵測中…" : "自動偵測"}
+                  </button>
+                </div>
+              </div>
               <label className="block text-sm font-medium">
                 API 金鑰（Key）
                 <input ref={apiKeyRef} type="password" autoComplete="new-password" spellCheck={false}
-                  onChange={() => { if (clearKey) setClearKey(false); }}
-                  placeholder={clearKey ? "目前停用；貼上 Key 會啟用" : savedMember?.apiKeyDisabled ? "將恢復環境變數 Key；留空沿用" : savedMember?.apiKeyConfigured ? "目前可用；留空沿用" : "貼上 API Key"}
+                  onChange={(e) => { setHasTypedKey(Boolean(e.target.value.trim())); if (clearKey) setClearKey(false); }}
+                  placeholder={clearKey ? "目前停用；貼上 Key 會啟用" : providerChanged ? "切換供應商，請貼上新供應商的 Key" : savedMember?.apiKeyConfigured ? "已長期保存，留空不用重填" : "貼上 API Key（填一次長期保存）"}
                   className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
               </label>
               {savedMember && (savedMember.apiKeyConfigured || savedMember.apiKeyDisabled) && (
                 <label className="flex items-center gap-2 text-xs">
                   <input type="checkbox" checked={clearKey} onChange={e => {
                     setClearKey(e.target.checked);
-                    if (e.target.checked && apiKeyRef.current) apiKeyRef.current.value = "";
-                  }} /> {clearKey ? "金鑰已停用；取消勾選可恢復環境變數" : "停用此成員的金鑰"}
+                    if (e.target.checked && apiKeyRef.current) { apiKeyRef.current.value = ""; setHasTypedKey(false); }
+                  }} /> {clearKey ? "金鑰已停用；取消勾選可恢復" : "停用此成員的金鑰"}
                 </label>
               )}
-              <p className="text-xs text-[var(--dim)]">
-                {document.querySelector('meta[name="studio-preview"]')
-                  ? "本機預覽僅模擬 API，請使用假金鑰。"
-                  : <>表單輸入的金鑰只存於目前伺服器程序記憶體，不會寫入資料庫；程序重啟或改用其他程序後可能需要重新輸入。要持續使用，請在伺服器設定所選供應商對應的 <code>{(provider ?? inferProvider(draft.name)).toUpperCase()}_API_KEY</code> 環境變數。</>}
+              {savedMember?.apiKeyConfigured && !hasTypedKey && !clearKey && !providerChanged && (
+                <p className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                  Key 已長期保存，編輯其他欄位不用重填{savedMember.apiModel ? `；目前模型 ${savedMember.apiModel}` : ""}。
+                </p>
+              )}
+              {providerChanged && !hasTypedKey && (
+                <p role="alert" className="rounded-xl bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-700 dark:text-amber-400">
+                  已切換供應商：原供應商的 key 不會沿用（不會把一家的 key 送去另一家），請貼上新供應商的 key 再儲存，模型會自動偵測。
+                </p>
+              )}
+              {savedMember && !savedMember.apiKeyConfigured && !hasTypedKey && !providerChanged && (
+                <p role="alert" className="rounded-xl bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-700 dark:text-amber-400">
+                  尚未填 API key：貼上 key 按儲存，{draft.name || "這位成員"} 才能直連回覆；填一次就長期保存，模型自動偵測。
+                </p>
+              )}
+              {saveMessage && (
+                <p role={saveMessage.kind === "error" ? "alert" : "status"}
+                  className={`rounded-xl px-3 py-2 text-xs font-bold ${saveMessage.kind === "error" ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"}`}>
+                  {saveMessage.text}
+                </p>
+              )}
+              <p className="text-xs leading-relaxed text-[var(--dim)]">
+                Key 長期保存在工作室的伺服器資料庫裡，不會回傳到畫面、也不會寫進聊天訊息或匯出檔；能存取工作室資料庫的人能讀到它，建議用免費額度的 key 就好。
               </p>
             </div>
           )}
@@ -836,6 +1022,11 @@ function MemberPanel({
                   {!m.enabled && <span className="text-xs text-[var(--dim)]">已退出</span>}
                 </p>
                 <p className="truncate text-xs text-[var(--dim)]">{m.accessNote}</p>
+                {channelOf(m) === "api" && m.apiKeyConfigured === false && (
+                  <p className="truncate text-xs font-bold text-amber-600 dark:text-amber-400">
+                    尚未填 API key：點編輯貼上 key，填一次長期保存、模型自動偵測
+                  </p>
+                )}
                 {healthDetail(m) && (
                   <p className={`truncate text-xs ${m.health?.state === "failed" ? "text-red-500" : "text-[var(--dim)]"}`}>
                     {healthDetail(m)}
@@ -865,8 +1056,23 @@ function MemberPanel({
       </ul>
       <details className="mt-3 text-xs text-[var(--dim)]">
         <summary className="cursor-pointer">協作規則</summary>
-        <p className="mt-1 leading-relaxed">預設由小米回答；需要補位、審查或你點名時才邀請其他成員。未完成項目標示未驗證。</p>
+        <p className="mt-1 leading-relaxed">預設由小米回答；需要補位、審查或爸爸點名時才邀請其他成員。未完成項目標示未驗證。</p>
       </details>
+      {(() => {
+        const mounts = loadMountLog();
+        const last = mounts[mounts.length - 1];
+        if (!last) return null;
+        const time = new Date(last.at).toLocaleString("zh-TW", {
+          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+        });
+        const sourceLabel =
+          last.source === "memory" ? "記憶體畫面" : last.source === "snapshot" ? "本機快照" : "無快照（開門中）";
+        return (
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            畫面紀錄：最近開啟 {mounts.length} 次，上次 {time}，來源 {sourceLabel}
+          </p>
+        );
+      })()}
       <button
         type="button"
         className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 font-bold text-[var(--on-accent)]"
@@ -1448,22 +1654,30 @@ export function App() {
   // 目前輸入框草稿屬於哪個房間（切房間時換上該房間自己的草稿，互不覆蓋）。
   const draftRoomRef = useRef<number | null>(initialStore.roomId ?? null);
   const composingRef = useRef(false);
-  // 是否貼著聊天底部：爸爸往上翻或打字時，新訊息到來不硬把畫面拉走。
+  // 是否貼著聊天底部：爸爸往上翻看舊訊息時，新訊息到來不硬把畫面拉走，
+  // 改顯示「有新訊息 ↓」按鈕，他點了才捲到底。
   const stickToBottomRef = useRef(true);
   const scrolledRoomRef = useRef<number | null>(null);
+  // 已到達訊息 id 集合：新到達（新訊息/中轉卡變回覆）才算未讀，
+  // 排序改傳達順序後不能再用尾巴 id 判斷（慢回覆 id 小但到達晚）。
+  const arrivedRef = useRef<{ ids: Set<number>; maxKey: number } | null>(null);
+  const [unseenCount, setUnseenCount] = useState(0);
 
-  // 重載先顯示本機快照（舊畫面立刻出來），背景抓最新資料即時更新：
-  // 新訊息直接出現在聊天區，不閃「工作室開門中」。
+  // 重載先顯示最後畫面（記憶體或本機快照，舊畫面立刻出來），背景抓最新
+  // 資料即時更新：新訊息直接出現在聊天區，不閃「工作室開門中」。
+  // 快照房間與記住的房間不同也照樣先顯示（舊版在這裡把快照丟掉，電腦版
+  // 就整頁空白等開門）；背景抓到正確房間後自動換上，期間不覆寫記住的房間。
   const [initialSnapshot] = useState(loadStateSnapshot);
-  const snapshotData =
-    initialSnapshot &&
-    (!initialStore.roomId || initialSnapshot.roomId === initialStore.roomId)
-      ? initialSnapshot.data
-      : undefined;
+  const snapshotData = lastKnownState ?? initialSnapshot?.data;
+  const snapshotSource: "memory" | "snapshot" | "none" = lastKnownState
+    ? "memory"
+    : initialSnapshot
+      ? "snapshot"
+      : "none";
   const state = useQuery({
     queryKey: ["state", roomId ?? 0],
     queryFn: () => api.getState(roomId ? { roomId } : {}),
-    initialData: !roomId || snapshotData?.activeRoom?.id === roomId ? snapshotData : undefined,
+    initialData: snapshotData,
     // 快照視為已過期：一掛載就背景刷新，新訊息即時補上，畫面不空白。
     initialDataUpdatedAt: 0,
     refetchOnMount: "always",
@@ -1480,12 +1694,15 @@ export function App() {
         d.debate?.status === "waiting" || d.debate?.status === "running";
       const groupChatActive =
         d.groupChat?.status === "waiting" || d.groupChat?.status === "running";
-      // 即時顯示靠伺服器刷新通知；這裡是通知漏接時的備援，8 秒補抓一次。
+      // 即時顯示靠伺服器刷新通知；這裡是通知漏接時的備援，3 秒補抓一次。
       const sequenceActive = d.sequence?.status === "waiting" || d.sequence?.status === "running";
-      return relayPending || wfActive || debateActive || groupChatActive || sequenceActive ? 8000 : false;
+      return relayPending || wfActive || debateActive || groupChatActive || sequenceActive ? 3000 : false;
     },
   });
   const data = state.data;
+  // 還在顯示快照舊畫面（背景抓取未成功回來）：這段期間不把快照的房間
+  // 寫回記住的房間、不重存快照，等真資料到了再做。
+  const showingSnapshot = Boolean(snapshotData) && state.dataUpdatedAt === 0;
   const members = useMemo(() => data?.members ?? [], [data]);
   const joined = members.filter((m) => m.enabled);
   const activeRoom = data?.activeRoom ?? null;
@@ -1495,19 +1712,19 @@ export function App() {
         !state.isFetching && activeRoom.id !== roomId) setRoomId(activeRoom.id);
   }, [roomId, activeRoom?.id, state.isSuccess, state.isPlaceholderData, state.isFetching]);
   const messages = data?.messages ?? [];
-  const [historyBefore, setHistoryBefore] = useState<number | null>(null);
+  const [historyBefore, setHistoryBefore] = useState<MessageCursor | null>(null);
   const historyScroll = useRef<{ height: number; top: number } | null>(null);
   const history = useInfiniteQuery({
     queryKey: ["roomHistory", activeRoom?.id, historyBefore],
     enabled: Boolean(activeRoom && historyBefore),
-    initialPageParam: historyBefore ?? 0,
+    initialPageParam: historyBefore ?? { pending: false, key: 0, id: 1 },
     queryFn: ({ pageParam }) => api.loadMessagesBefore({ roomId: activeRoom!.id, before: pageParam }),
     getNextPageParam: page => page.next ?? undefined,
   });
   const displayMessages = useMemo(() => {
     const older = [...(history.data?.pages ?? [])].reverse().flatMap(page => page.messages);
     const unique = new Map([...older, ...messages].map(m => [m.id, m]));
-    return [...unique.values()].sort((a, b) => a.id - b.id);
+    return [...unique.values()].sort(byDelivered);
   }, [history.data, messages]);
   const rememberScroll = () => {
     const el = scrollRef.current?.parentElement;
@@ -1548,9 +1765,19 @@ export function App() {
     return promise;
   };
 
+  // 每次成功載入就更新本機快照；掛載只記一次，供日後對照閃爍原因。
+  const mountRecordedRef = useRef(false);
   useEffect(() => {
-    if (data && !state.isPlaceholderData) saveStateSnapshot(data);
-  }, [data, state.isPlaceholderData]);
+    if (!mountRecordedRef.current) {
+      mountRecordedRef.current = true;
+      recordMount(snapshotSource);
+    }
+    // 只在掛載時記一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (data && !state.isPlaceholderData && !showingSnapshot) saveStateSnapshot(data);
+  }, [data, state.isPlaceholderData, showingSnapshot]);
 
   const host = joined.find((m) => m.kind === "builtin") ?? joined[0];
 
@@ -1597,9 +1824,11 @@ export function App() {
   }, [activeRoom?.id]);
 
   // 房間確定後換上該房間的草稿；切房間時舊房間草稿已即打即存，不會被蓋掉。
+  // 還在顯示快照舊畫面時先不動：快照房間可能不是記住的房間，真資料到
+  // 了（showingSnapshot 變 false）這個 effect 會再跑一次補上。
   useEffect(() => {
     const id = activeRoom?.id;
-    if (!id) return;
+    if (!id || showingSnapshot) return;
     updateComposerStore((store) => {
       store.roomId = id;
     });
@@ -1610,7 +1839,7 @@ export function App() {
       setDraft(stored);
       setReplyTo(null);
     }
-  }, [activeRoom?.id]);
+  }, [activeRoom?.id, showingSnapshot]);
 
   // 指定回覆還原：重載後引用還在；原訊息已被清掉/刪掉就清掉殘留紀錄。
   useEffect(() => {
@@ -1667,13 +1896,17 @@ export function App() {
 
   useEffect(() => {
     const id = activeRoom?.id;
-    if (!id || !members.length) return;
+    if (!id || !members.length || showingSnapshot) return;
     const valid = (ids: number[]) => ids.filter(memberId => members.some(m => m.id === memberId && m.enabled));
     const h = members.find(m => m.enabled && m.kind === "builtin") ?? members.find(m => m.enabled);
     if (preferencesRoom.current === id) {
       setSelected(prev => {
         const next = valid(prev);
-        return next.length === prev.length ? prev : next.length ? next : h ? [h.id] : [];
+        if (next.length === prev.length) return prev;
+        if (next.length) return next;
+        // 選的那位被移除/停用才退回小米，並明示，不默默跳。
+        if (prev.length && h) setNotice(`你選的成員已被移除或停用，先切回${h.name}。`);
+        return h ? [h.id] : [];
       });
       return;
     }
@@ -1686,7 +1919,7 @@ export function App() {
     setWorkflowTask(store.roomWorkflowTasks?.[id] ?? (legacy ? initialStore.workflowTask : undefined) ?? "");
     setSelected(restored.length ? restored : h ? [h.id] : []);
     setPreferencesReady(id);
-  }, [activeRoom?.id, members, initialStore]);
+  }, [activeRoom?.id, members, initialStore, showingSnapshot]);
 
   const resizeComposer = () => {
     const el = composerRef.current;
@@ -1701,28 +1934,69 @@ export function App() {
     if (!composingRef.current) resizeComposer();
   }, [draft]);
 
-  // 追蹤爸爸是不是貼著底部；往上翻看舊訊息時，背景新訊息不硬拉畫面。
+  // 追蹤爸爸是不是貼著底部（96px 內算貼底）；自己捲回底部就清掉未讀提示。
   useEffect(() => {
     const el = scrollRef.current?.parentElement;
     if (!el) return;
     const onScroll = () => {
-      stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+      stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+      if (stickToBottomRef.current) setUnseenCount((c) => (c === 0 ? c : 0));
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
   }, [activeRoom?.id]);
 
-  useEffect(() => {
+  const jumpToBottom = () => {
+    const el = scrollRef.current?.parentElement;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setUnseenCount(0);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+
+  // 新訊息捲動決策（layout effect，畫面繪製前決定，不閃跳）：
+  // 切房間/初次載入捲到底；爸爸自己送的訊息捲到底；本來就貼著底部就跟著
+  // 捲；往上翻看舊訊息時絕不硬拉，只累計未讀並顯示「有新訊息 ↓」。
+  useLayoutEffect(() => {
     // scrollRef 掛在訊息內容上，真正捲動的是它的父層 OneScreen.Fill。
     const el = scrollRef.current?.parentElement;
     if (!el || !activeRoom) return;
-    const roomChanged = scrolledRoomRef.current !== activeRoom.id;
-    if (roomChanged) {
+    const arrivedMsgs = displayMessages.filter((m) => !isPendingRelay(m));
+    const arrived = {
+      ids: new Set(arrivedMsgs.map((m) => m.id)),
+      maxKey: arrivedMsgs.reduce((mx, m) => Math.max(mx, cursorOf(m).key), 0),
+    };
+    if (scrolledRoomRef.current !== activeRoom.id) {
       scrolledRoomRef.current = activeRoom.id;
       stickToBottomRef.current = true;
+      arrivedRef.current = arrived;
+      setUnseenCount(0);
+      el.scrollTop = el.scrollHeight;
+      return;
     }
+    const prev = arrivedRef.current;
+    arrivedRef.current = arrived;
+    if (!prev) {
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    // 載入較早紀錄也會多出已到達 id，但傳達時間比目前最新還舊，不算新訊息。
+    const fresh = arrivedMsgs.filter((m) => !prev.ids.has(m.id) && cursorOf(m).key >= prev.maxKey);
+    if (fresh.length > 0) {
+      if (stickToBottomRef.current || fresh.some((m) => m.authorKind === "user")) {
+        stickToBottomRef.current = true;
+        setUnseenCount(0);
+        el.scrollTop = el.scrollHeight;
+      } else {
+        setUnseenCount((c) => c + fresh.length);
+      }
+      return;
+    }
+    if (displayMessages.length === 0) setUnseenCount(0);
+    // 沒有新到達（等待卡狀態刷新、思考中指示）：只有本來貼底才跟著捲，
+    // 往上翻看時位置不動。
     if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages.length, typing.length, activeRoom]);
+  }, [displayMessages, typing.length, activeRoom?.id]);
 
   const clearChat = useMutation({
     mutationFn: () => api.clearMessages({ roomId: activeRoom?.id ?? 0 }),
@@ -1782,6 +2056,7 @@ export function App() {
     claude: ["Claude", "克勞德"],
     gemini: ["Gemini"],
     groq: ["Groq"],
+    openrouter: ["OpenRouter"],
   };
   const excludedFrom = (text: string): Member[] =>
     joined.filter((m) => {
@@ -2198,6 +2473,7 @@ export function App() {
     setDraftAndPersist("", sentRoomId);
     chooseReplyTo(null);
     stickToBottomRef.current = true;
+    setUnseenCount(0);
     let posted = false;
     try {
       const { message } = await api.postUserMessage({
@@ -2237,8 +2513,7 @@ export function App() {
             : [];
         await runResponders(responders, message.id, judge, text);
       }
-      // 本輪指定只用一次：下一句回到預設只有小米主要回覆。
-      setSelected(host ? [host.id] : []);
+      // 保持爸爸上次選的座位：連續發言都送同一位，直到他自己改選，不跳回小米。
     } catch {
       if (!posted) {
         if (!draftRef.current) setDraftAndPersist(text, sentRoomId);
@@ -2293,14 +2568,10 @@ export function App() {
         (data?.groupChat && data.groupChat.status !== "done")) {
       setNotice("房間已有工作，請先完成或停止，再規劃新流程。"); return;
     }
+    // 只開安排任務面板（輸入框草稿僅預填），爸爸確認任務、按開始才規劃；
+    // 不因輸入框有字就直接跑（那正是「沒叫我安排就自己跑」的退步）。
     const text = draft.trim();
-    if (text && !replyTo && (!workflowTask.trim() || workflowTask.trim() === text)) {
-      if (text.length > 2000) { setNotice("流程任務最多 2000 字，請縮短後再規劃。"); return; }
-      setWorkflowTask(text);
-      void startWorkflow(text);
-      return;
-    }
-    if (!workflowTask.trim() && text) setWorkflowTask(text);
+    if (!workflowTask.trim() && text && !replyTo) setWorkflowTask(text);
     setWorkflowTaskError("");
     setWorkflowTaskOpen(true);
   };
@@ -2338,7 +2609,7 @@ export function App() {
       if (planningRequest.current?.id !== id) return;
       const known = ["主 AI 回傳的派工資料不完整，請重新規劃。", "主 AI 規劃服務暫時無法使用，請稍後重試。", "找不到這個房間"];
       setWorkflowTaskError(error instanceof Error && known.includes(error.message)
-        ? error.message : "無法連線至規劃服務，請確認預覽服務仍在執行後重試。");
+        ? error.message : "規劃失敗，請稍後再試。");
       setWorkflowTaskOpen(true);
     } finally {
       if (planningRequest.current?.id === id) {
@@ -2657,7 +2928,7 @@ export function App() {
     const archiveMessages: Message[] = [];
     let archiveEvents: RelayEvent[] = [];
     try {
-      let after = 0;
+      let after: MessageCursor | null = null;
       let through: number | undefined;
       do {
         const page = await api.exportRoomPage({ roomId, after, ...(through ? { through } : {}) });
@@ -2719,7 +2990,9 @@ export function App() {
       </OneScreen>
     );
   }
-  if (roomId && (state.isPlaceholderData || (activeRoom && activeRoom.id !== roomId))) {
+  // 快照舊畫面期間不擋：快照房間可能不是記住的房間，先顯示舊畫面、
+  // 背景換正確房間（擋住就又變整頁空白等開門）。手動切房間才擋。
+  if (roomId && !showingSnapshot && (state.isPlaceholderData || (activeRoom && activeRoom.id !== roomId))) {
     return (
       <OneScreen maxWidth="100%" className="items-center justify-center gap-3 bg-[var(--bg)] px-6 text-center">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -2768,7 +3041,7 @@ export function App() {
           <span className="flex-1 md:hidden" />
           {joined.length > 0 && (
             <span className="max-w-[38vw] shrink-0 truncate text-xs whitespace-nowrap text-[var(--dim)]"
-              title={`本輪發言：${selectedNames.join("、") || "未選"}（預設只有小米；點座位或 @點名才叫其他人，送出後自動重置）`}>
+              title={`目前選的：${selectedNames.join("、") || "未選"}（送出後保持不變，連續發言都送給同一位；點座位改選）`}>
               本輪：{selectedNames.join("、") || "未選"}
             </span>
           )}
@@ -2912,7 +3185,7 @@ export function App() {
             <div className="flex justify-center">
               {history.isError ? <button onClick={() => { rememberScroll(); void history.refetch(); }}>載入失敗，重試</button>
                 : historyBefore === null ? <button className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-sm"
-                    onClick={() => { if (messages[0]) { rememberScroll(); setHistoryBefore(messages[0].id); } }}>載入較早紀錄</button>
+                    onClick={() => { if (messages[0]) { rememberScroll(); setHistoryBefore(cursorOf(messages[0])); } }}>載入較早紀錄</button>
                 : history.hasNextPage ? <button className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-sm" disabled={history.isFetching}
                     onClick={() => { rememberScroll(); void history.fetchNextPage(); }}>{history.isFetching ? "載入中…" : "載入更早紀錄"}</button>
                 : history.isFetching ? <span className="text-sm text-[var(--dim)]">載入中…</span> : <span className="text-sm text-[var(--dim)]">已到紀錄開頭</span>}
@@ -2963,7 +3236,7 @@ export function App() {
             }
             const isUser = message.authorKind === "user";
             const member = members.find((m) => m.id === message.memberId);
-            const time = new Date(message.createdAt).toLocaleTimeString("zh-TW", {
+            const time = new Date(message.deliveredAt ?? message.createdAt).toLocaleTimeString("zh-TW", {
               hour: "2-digit", minute: "2-digit", hour12: false,
             });
             return (
@@ -3058,7 +3331,7 @@ export function App() {
 
       {/* 提示浮在輸入區上方，不佔版面：背景刷新跳出提示時，聊天區與輸入框都不移位。 */}
       <div className="relative shrink-0">
-        {(notice || state.error) && (
+        {(notice || state.error || unseenCount > 0) && (
           <div className="absolute right-3 bottom-full left-3 z-30 mb-2 flex flex-col gap-2">
             {state.error && (
               <div role="alert" className="flex items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm shadow-lg">
@@ -3074,6 +3347,14 @@ export function App() {
                 <span className="flex-1">{notice}</span>
                 <button type="button" aria-label="關閉提示" className="rounded-full p-1.5" onClick={() => setNotice("")}>
                   <X size={15} />
+                </button>
+              </div>
+            )}
+            {unseenCount > 0 && (
+              <div className="flex justify-end">
+                <button type="button" onClick={jumpToBottom}
+                  className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--on-accent)] shadow-lg">
+                  有新訊息{unseenCount > 1 ? ` ${unseenCount} 則` : ""} ↓
                 </button>
               </div>
             )}
@@ -3161,7 +3442,7 @@ export function App() {
                 }
               }}
               rows={1}
-              placeholder={mode === "split" ? "先選座位與順序，再輸入接力任務" : mode === "race" ? "先選參賽成員，再輸入共同題目" : "跟小米說… 說「群聊」大家接話；@全體 大家回答"}
+              placeholder={mode === "split" ? "先選座位與順序，再輸入接力任務" : mode === "race" ? "先選參賽成員，再輸入共同題目" : `跟${selectedNames.join("、") || "小米"}說… 說「群聊」大家接話；@全體 大家回答`}
               className="max-h-[132px] min-h-11 flex-1 resize-none overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-[15px] leading-snug"
             />
             <button type="button" disabled={busy || !draft.trim()} onClick={() => void send()}
@@ -3179,8 +3460,8 @@ export function App() {
           <div className="space-y-4">
             <label className="block text-sm font-medium">
               辯論題目
-              <textarea value={debateTopic} onChange={e => setDebateTopic(e.target.value)}
-                maxLength={2000} rows={3} placeholder="例如：AI 工作室應優先追求效率還是完整性？"
+              <textarea {...FIELDS.startDebate.topic} value={debateTopic} onChange={e => setDebateTopic(e.target.value)}
+                rows={3} placeholder="例如：AI 工作室應優先追求效率還是完整性？"
                 className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5" />
             </label>
             <label className="block text-sm font-medium">
@@ -3288,19 +3569,19 @@ export function App() {
                 <details className="mt-2 text-sm">
                   <summary className="cursor-pointer font-bold">理由與交付</summary>
                 <label className="mt-2 block text-sm font-bold">派工理由
-                  <input value={stage.reason} disabled={busy} maxLength={2000}
+                  <input {...FIELDS.planWorkflow.stages.reason} value={stage.reason} disabled={busy}
                     onChange={e => patchProposalStage(index, { reason: e.target.value, manualReason: true })}
                     className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2" />
                 </label>
                 <label className="mt-2 block text-sm font-bold">預計交付
-                  <input value={stage.deliverable ?? ""} disabled={busy} maxLength={2000}
+                  <input {...FIELDS.planWorkflow.stages.deliverable} value={stage.deliverable ?? ""} disabled={busy}
                     onChange={e => patchProposalWithDependencies(index, { deliverable: e.target.value, manualDeliverable: true })}
                     className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2" />
                 </label>
                 </details>
                 <details className="mt-2 text-sm">
                   <summary className="cursor-pointer font-bold">工作指令{stage.draftNeeded ? "（確認時更新）" : stage.manualReview ? "（已保留，請確認適用調整後流程）" : ""}</summary>
-                  <textarea rows={3} value={stage.instruction ?? ""} disabled={busy} maxLength={4000}
+                  <textarea {...FIELDS.planWorkflow.stages.instruction} rows={3} value={stage.instruction ?? ""} disabled={busy}
                     aria-label={`第 ${index} 階段「${stage.label}」工作指令`}
                     placeholder="輸入這階段要完成的工作與交付要求"
                     onChange={e => patchProposalWithDependencies(index, { instruction: e.target.value, draftNeeded: false, manualInstruction: true, manualReview: false })}

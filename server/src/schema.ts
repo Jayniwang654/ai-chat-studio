@@ -73,6 +73,10 @@ export const messages = sqliteTable("messages", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+  // 實際傳達（回覆到達/失敗定案）時間：聊天排序以此為準，不以派送卡
+  // 建立時間。等待中的中轉卡為 null，排在最底部等待區；回覆一到就
+  // 寫入到達時間、移到到達順序的位置。null 且非等待中者以 created_at 計。
+  deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }),
 });
 
 // 中轉事件紀錄：每次派送/重送/取回/逾時判斷都留一行，漏回時可回溯卡在哪一步。

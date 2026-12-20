@@ -1,4 +1,4 @@
-﻿export const PLANNED_STAGES = ["analyze", "research", "plan", "execute", "review", "improve", "retro"] as const;
+export const PLANNED_STAGES = ["analyze", "research", "plan", "execute", "review", "improve", "retro"] as const;
 export type PlannedStageKey = typeof PLANNED_STAGES[number];
 
 type ProposalFields = {
